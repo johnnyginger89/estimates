@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     shuffle_confirm_threshold: float = Field(0.95, gt=0, le=1)
 
     # ------------------------------------------------------------------ providers
-    providers_enabled: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["simulated"])
+    providers_enabled: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["simulated", "vision_sim"])
     sim_tables: int = Field(12, ge=0, le=5000)
     sim_speed: float = Field(1.0, gt=0)
     sim_seed: Optional[int] = 1234

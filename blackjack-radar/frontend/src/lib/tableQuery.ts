@@ -130,6 +130,8 @@ export function sortRows(rows: TableRow[], sort: SortState, ages: Record<string,
       }
       const cond = CONDITION_RANK[y.row.condition] - CONDITION_RANK[x.row.condition];
       if (cond !== 0) return cond;
+      const adv = (y.row.advantage?.mean ?? -Infinity) - (x.row.advantage?.mean ?? -Infinity);
+      if (adv !== 0 && Number.isFinite(adv)) return adv;
       const name = x.row.table_name.localeCompare(y.row.table_name);
       return name !== 0 ? name : x.i - y.i;
     })

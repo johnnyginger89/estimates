@@ -1,5 +1,5 @@
 /** Dashboard: summary tiles, filters and the live sortable table monitor. */
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useMemo, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import type { Condition, TableRow } from "../api/types";
 import { useLive } from "../hooks/live";
@@ -94,7 +94,7 @@ function FilterBar({
           id="f-search"
           type="search"
           placeholder="table, provider, casino, rules…"
-          className="w-56"
+          className="w-48"
           value={filters.search}
           onChange={(e) => set("search", e.target.value)}
         />
@@ -157,9 +157,9 @@ function FilterBar({
       <div className="flex flex-col gap-1">
         <span className="label">Min bet range</span>
         <div className="flex items-center gap-1">
-          <NumberInput ariaLabel="Min bet from" value={filters.minBetFrom} onChange={(v) => set("minBetFrom", v)} className="w-16" placeholder="from" />
+          <NumberInput ariaLabel="Min bet from" value={filters.minBetFrom} onChange={(v) => set("minBetFrom", v)} className="w-[60px]" placeholder="min" />
           <span className="text-fg-mute">–</span>
-          <NumberInput ariaLabel="Min bet to" value={filters.minBetTo} onChange={(v) => set("minBetTo", v)} className="w-16" placeholder="to" />
+          <NumberInput ariaLabel="Min bet to" value={filters.minBetTo} onChange={(v) => set("minBetTo", v)} className="w-[60px]" placeholder="max" />
         </div>
       </div>
       <div className="pb-1">
@@ -184,7 +184,7 @@ function NumFilter({ id, label, value, onChange, step }: { id: string; label: st
       <label className="label" htmlFor={id}>
         {label}
       </label>
-      <NumberInput id={id} value={value} onChange={onChange} step={step} className="w-[72px]" placeholder="any" />
+      <NumberInput id={id} value={value} onChange={onChange} step={step} className="w-[64px]" placeholder="any" />
     </div>
   );
 }
@@ -269,18 +269,20 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
         <span className={c.decks_estimate_reliable ? "" : "text-fg-mute"}>{fmtNum(c.decks_remaining, 2)}</span>
       </td>
       <td className="r">
-        <PenetrationBar pct={c.penetration_pct} cut={row.rules.penetration} />
+        <PenetrationBar pct={c.penetration_pct} cut={row.rules.penetration} width={44} />
       </td>
       <td className="r num">
         {adv ? (
           <div className="flex items-center justify-end gap-2" title={`95% range ${fmtSignedPct(adv.lo)} … ${fmtSignedPct(adv.hi)} (${adv.method})`}>
-            <span className="text-fg-mute text-[10.5px]">
-              {fmtSignedPct(adv.lo, 1)}…{fmtSignedPct(adv.hi, 1)}
+            <RangeBar mean={adv.mean} lo={adv.lo} hi={adv.hi} width={48} />
+            <span className="flex flex-col items-end leading-[1.05]">
+              <Flash value={+adv.mean.toFixed(4)} className="text-right font-semibold" style={{ color: row.condition === "grey" ? COLORS.fgMute : signedColor(adv.mean) }}>
+                {fmtSignedPct(adv.mean, 2)}
+              </Flash>
+              <span className="text-fg-mute text-[9.5px]">
+                {fmtSignedPct(adv.lo, 1)}…{fmtSignedPct(adv.hi, 1)}
+              </span>
             </span>
-            <RangeBar mean={adv.mean} lo={adv.lo} hi={adv.hi} width={60} />
-            <Flash value={+adv.mean.toFixed(4)} className="w-[58px] text-right font-semibold" style={{ color: row.condition === "grey" ? COLORS.fgMute : signedColor(adv.mean) }}>
-              {fmtSignedPct(adv.mean, 2)}
-            </Flash>
           </div>
         ) : (
           <span className="text-fg-mute">—</span>
@@ -324,14 +326,16 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
         <ConnectionLabel state={row.connection} latencyMs={row.latency_ms} />
       </td>
       <td className="r num" style={{ color: stale ? COLORS.yellow : COLORS.fgDim }}>
-        {fmtAge(age)}
-        {stale ? <span className="ml-1 chip border-cond-yellow/50 text-cond-yellow">stale</span> : null}
+        <span className={stale ? "tip" : undefined} data-tip={stale ? "Stale: no recent update — no recommendation" : undefined}>
+          {stale ? "⚠ " : ""}
+          {fmtAge(age)}
+        </span>
       </td>
     </tr>
   );
 }
 
-const DEFAULT_SORT: SortState = { key: "advantage", dir: "desc" };
+const DEFAULT_SORT: SortState = { key: "condition", dir: "desc" };
 
 export function Dashboard() {
   const live = useLive();
@@ -339,7 +343,6 @@ export function Dashboard() {
   const navigate = useNavigate();
   const [filters, setFilters] = usePersistentState<TableFilters>("bjr.dashboard.filters", EMPTY_FILTERS);
   const [sort, setSort] = usePersistentState<SortState>("bjr.dashboard.sort", DEFAULT_SORT);
-  const [, setFocus] = useState<string | null>(null);
 
   const allRows = useMemo(() => Object.values(live.tables), [live.tables]);
   const ages = useMemo(() => {
@@ -360,10 +363,7 @@ export function Dashboard() {
 
   const onSort = (k: SortKey) =>
     setSort((s) => (s.key === k ? { key: k, dir: s.dir === "asc" ? "desc" : "asc" } : { key: k, dir: k === "provider" || k === "table" || k === "phase" || k === "age" ? "asc" : "desc" }));
-  const open = (id: string) => {
-    setFocus(id);
-    navigate(`/table/${encodeURIComponent(id)}`);
-  };
+  const open = (id: string) => navigate(`/table/${encodeURIComponent(id)}`);
 
   return (
     <div className="flex flex-col gap-3">

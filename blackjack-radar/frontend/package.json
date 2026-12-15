@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "screenshots": "python3 scripts/screenshots.py"
+    "screenshots": "python3 scripts/screenshots.py",
+    "e2e": "python3 scripts/e2e_live.py"
   },
   "dependencies": {
     "react": "^19.3.1",

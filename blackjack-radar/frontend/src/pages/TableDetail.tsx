@@ -216,7 +216,7 @@ export function RulesPanel({ rules, label }: { rules: TableRules; label: string 
 
 // ------------------------------------------------------------------ card history
 const STATE_COLOR: Record<string, string> = { counted: COLORS.fg, unseen: COLORS.fgMute, missed: COLORS.red };
-const CARD_GRID = "grid grid-cols-[70px_1fr_64px_44px_44px_64px_74px_58px] gap-2 items-center px-2";
+const CARD_GRID = "grid grid-cols-[66px_62px_62px_40px_40px_70px_92px_1fr] gap-2 items-center px-2";
 
 function CardHistory({ cards }: { cards: CardSlot[] }) {
   const [round, setRound] = useState("");
@@ -477,10 +477,17 @@ export function TableDetail() {
         <CardHistory cards={t.cards} />
         <Panel
           title="Shoe composition remaining"
-          right={t.count.composition_remaining ? <span className="text-fg-mute">{t.count.composition_complete ? "exact" : "approximate (unseen cards)"}</span> : null}
+          right={
+            t.count.composition_remaining ? (
+              <span className="text-fg-mute">
+                % of each rank left · <span className="text-cond-yellow">- - shoe {fmtPctValue(100 - t.count.penetration_pct, 0)} left</span> ·{" "}
+                {t.count.composition_complete ? "exact" : "approx. (unseen cards)"}
+              </span>
+            ) : null
+          }
         >
           {t.count.composition_remaining ? (
-            <CompositionChart remaining={t.count.composition_remaining} decks={t.rules.decks} height={280} />
+            <CompositionChart remaining={t.count.composition_remaining} decks={t.rules.decks} height={290} />
           ) : (
             <Empty>Composition is only shown while the count is valid ({t.count.status}).</Empty>
           )}
@@ -492,7 +499,7 @@ export function TableDetail() {
         <ErrorList errors={t.errors} />
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-[1fr_2fr] gap-3">
+      <div className="grid grid-cols-1 xl:grid-cols-[1fr_2.5fr] gap-3 items-start">
         <RulesPanel rules={t.rules} label={t.rules_label} />
         <Panel title="Basic strategy" right={t.strategy_chart ? <span className="num text-fg-mute">{t.strategy_chart.rules}</span> : null}>
           {t.strategy_chart ? <StrategyGrid chart={t.strategy_chart} /> : <Empty>No strategy chart for these rules.</Empty>}

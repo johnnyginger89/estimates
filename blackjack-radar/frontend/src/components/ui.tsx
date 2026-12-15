@@ -114,7 +114,7 @@ export function ConnectionLabel({ state, latencyMs }: { state: ConnectionState; 
         {state === "connected" && latencyMs !== null && latencyMs !== undefined ? (
           <span className="num">{Math.round(latencyMs)}ms</span>
         ) : (
-          state
+          state === "reconnecting" ? "reconn." : state
         )}
       </span>
     </span>
@@ -374,8 +374,7 @@ export function NumberInput({
   useEffect(() => {
     const parsed = text.trim() === "" ? null : Number(text);
     if (parsed !== value) setText(value === null ? "" : String(value));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
+    }, [value]);
   return (
     <input
       id={id}
@@ -387,7 +386,7 @@ export function NumberInput({
       placeholder={placeholder}
       disabled={disabled}
       aria-label={ariaLabel}
-      className={cx("w-full", className)}
+      className={className ?? "w-full"}
       value={text}
       onChange={(e) => {
         setText(e.target.value);

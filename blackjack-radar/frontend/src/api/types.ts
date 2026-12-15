@@ -325,14 +325,23 @@ export interface SystemStats {
   cpu_pct: number;
   ram_pct: number;
   process_rss_mb: number;
+  process_cpu_pct?: number;
+  cpu_count?: number;
   workers_active: number;
   worker_limit: number;
   tables_monitored: number;
+  tables_queued?: number;
+  tables_connected?: number;
+  tables_merged?: number;
   events_per_s: number;
+  events_total?: number;
   latency_ms_avg: number | null;
+  latency_ms_p50?: number | null;
   latency_ms_p95: number | null;
   ws_clients: number;
   db_url_kind: string;
+  persist_errors?: number;
+  uptime_s?: number;
 }
 
 export type ProviderStatus = "active" | "disabled" | "error";
@@ -346,6 +355,7 @@ export interface ProviderInfo {
   blocker: string | null;
   tables: number;
   description: string;
+  last_error?: string | null;
 }
 
 /** GET|PUT /api/settings */
@@ -376,28 +386,45 @@ export interface Alert {
   url: string | null;
   is_simulated: boolean;
   channels: string[];
+  /** per-channel delivery result (present once dispatched) */
+  delivery?: Record<string, boolean>;
 }
 
 /** Value types allowed in a schema-tolerant config object. */
 export type ConfigPrimitive = string | number | boolean | null;
 
+/** Alert kinds that can be switched on/off (``AlertConfig.kinds`` keys). */
+export type ConfigurableAlertKind = Exclude<AlertKind, "test">;
+export type AlertChannelKey = "browser" | "desktop" | "telegram";
+
 /**
- * GET|PUT /api/alerts/config. The contract only names the endpoint, so every
- * field is optional; unknown primitive fields are rendered generically.
+ * GET|PUT /api/alerts/config (bjradar.alerts.engine.AlertConfig plus the
+ * read-only ``channel_status`` the backend adds). PUT merges the body into the
+ * current config, so sending the full object back is safe; ``channel_status``
+ * is ignored on PUT.
  */
 export interface AlertConfig {
-  enabled?: boolean;
-  min_true_count?: number;
-  min_advantage?: number;
-  min_confidence?: number;
-  kinds?: AlertKind[];
-  channels?: string[];
-  cooldown_s?: number;
-  include_simulated?: boolean;
-  telegram_configured?: boolean;
-  telegram_status?: string | null;
-  [extra: string]: ConfigPrimitive | string[] | undefined;
+  enabled: boolean;
+  /** fire a true_count alert when TC rises to >= this */
+  true_count_threshold: number;
+  /** hysteresis: re-arm once TC falls below threshold - rearm */
+  true_count_rearm: number;
+  /** fraction (0.005 = +0.5 %) */
+  advantage_threshold: number;
+  /** advantage alerts only for green (statistically significant) tables */
+  require_green: boolean;
+  cooldown_s: number;
+  include_simulated: boolean;
+  kinds: Partial<Record<ConfigurableAlertKind, boolean>> & Record<string, boolean>;
+  channels: Partial<Record<AlertChannelKey, boolean>> & Record<string, boolean>;
+  /** per channel: "ready" or a human-readable reason it cannot deliver (read-only) */
+  channel_status?: Record<string, string>;
+  /** any field a newer backend adds (rendered generically, sent back unchanged) */
+  [extra: string]: unknown;
 }
+
+/** POST /api/alerts/test returns the dispatched test alert (with ``delivery``). */
+export type AlertTestResult = Alert;
 
 // ---------------------------------------------------------------- simulator
 
@@ -473,16 +500,45 @@ export interface PenetrationComparisonItem {
 
 export type SimRunStatus = "queued" | "running" | "done" | "error";
 
+export type SimRunKind = "simulation" | "compare_penetration";
+
+/** GET /api/sim/runs/{id} */
 export interface SimRun {
   run_id: string;
+  kind?: SimRunKind | string;
   status: SimRunStatus;
   /** 0..1 */
   progress: number;
-  kind?: "simulation" | "compare_penetration" | string;
-  config: Partial<SimConfig> | { config: Partial<SimConfig>; penetrations: number[] } | null;
+  config: Partial<SimConfig> | null;
   result: SimResult | PenetrationComparisonItem[] | null;
   error: string | null;
   created_ts?: number;
+  finished_ts?: number | null;
+}
+
+/** Headline numbers of a finished run (GET /api/sim/runs list entries). */
+export interface SimRunSummaryStats {
+  rounds?: number;
+  ev_per_round?: number;
+  sd_per_round?: number;
+  roi?: number;
+  hourly_ev_units?: number;
+  risk_of_ruin_analytic?: number;
+  elapsed_s?: number;
+  hands_per_second?: number;
+}
+
+/** GET /api/sim/runs entry: like SimRun but with a compact ``summary`` instead of the full result. */
+export interface SimRunListItem {
+  run_id: string;
+  kind?: SimRunKind | string;
+  status: SimRunStatus;
+  progress: number;
+  config: Partial<SimConfig> | null;
+  error: string | null;
+  created_ts?: number;
+  finished_ts?: number | null;
+  summary: SimRunSummaryStats | (SimRunSummaryStats & { penetration: number })[] | null;
 }
 
 export interface SimRunAccepted {
@@ -491,99 +547,147 @@ export interface SimRunAccepted {
 
 // ---------------------------------------------------------------- paper betting
 
-export interface EquityPoint {
-  ts: number;
-  bankroll: number;
-}
-
-/** GET /api/paper/summary (hypothetical ledger). */
+/** GET /api/paper/summary (bjradar.paper.ledger.PaperLedger.summary; hypothetical ledger). */
 export interface PaperSummary {
+  is_hypothetical: boolean;
+  /** how outcomes are produced, e.g. "simulated outcome" */
+  outcome_basis: string;
   enabled: boolean;
-  is_hypothetical?: boolean;
-  currency?: string;
-  starting_bankroll?: number;
-  bankroll?: number;
-  net?: number;
-  total_wagered?: number;
-  bets?: number;
-  wins?: number;
-  losses?: number;
-  pushes?: number;
-  roi?: number;
-  ev_expected?: number;
-  max_drawdown?: number;
-  risk_of_ruin?: number | null;
-  equity_curve?: EquityPoint[];
+  bankroll_start: number;
+  bankroll: number;
+  /** settled bets */
+  bets: number;
+  open_bets: number;
+  void_bets: number;
+  total_wagered: number;
+  net: number;
+  roi: number;
+  /** sum of the model's expected value of each settled bet */
+  ev_total: number;
+  realised_minus_ev: number;
+  mean_net_per_bet: number;
+  sd_per_bet: number;
+  sd_total: number;
+  ci95_mean_net_per_bet: [number, number] | null;
+  ci95_net_total: [number, number] | null;
+  max_drawdown: number;
+  risk_of_ruin: number | null;
+  risk_of_ruin_basis: string;
+  session_pnl: number;
+  daily_pnl: number;
 }
 
+export type PaperBetStatus = "open" | "settled" | "void";
+
+/** GET /api/paper/bets entry (bjradar.paper.ledger.PaperBet), newest first. */
 export interface PaperBet {
-  id: string | number;
+  id: string;
   ts: number;
   table_id: string;
-  table_name?: string;
-  is_simulated?: boolean;
-  true_count: number | null;
-  advantage: number | null;
+  table_name: string;
+  round_id: string;
   amount: number;
-  units?: number;
-  outcome?: "win" | "loss" | "push" | "blackjack" | "surrender" | "pending" | string;
-  net: number | null;
-  bankroll_after?: number | null;
+  units: number;
+  true_count: number | null;
+  advantage: number;
+  expected_value: number;
+  status: PaperBetStatus;
+  outcome_net: number | null;
+  settled_ts: number | null;
+  outcome_basis: string;
+  is_simulated: boolean;
+  is_hypothetical?: boolean;
+  /** free-form detail (void_reason, simulated hand summary, rules, ...) */
+  detail?: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------- analytics
 
 export interface TcBucket {
   tc: number;
+  count?: number;
   freq: number;
 }
 
+export type AnalyticsVerdict = "worth_studying" | "unfavourable" | "insufficient_data";
+
+export interface TablePaperStats {
+  bets: number;
+  wagered: number;
+  ev_total: number;
+  realised: number;
+  outcome_basis: string;
+  roi: number | null;
+  estimated_roi: number | null;
+}
+
+/** GET /api/analytics/summary ``tables[]`` (bjradar.analytics.aggregates). */
 export interface TableAnalytics {
   table_id: string;
-  table_name?: string;
-  provider?: string;
-  is_simulated?: boolean;
-  shoes?: number;
-  rounds?: number;
-  avg_penetration_pct?: number | null;
-  tc_distribution?: TcBucket[];
-  freq_tc_positive?: number | null;
-  freq_advantage_positive?: number | null;
-  avg_shoe_duration_s?: number | null;
-  hands_per_hour?: number | null;
-  shuffles_per_hour?: number | null;
-  recognition_accuracy?: number | null;
-  verdict?: string | null;
+  table_name: string | null;
+  provider: string | null;
+  casino?: string | null;
+  is_simulated: boolean;
+  rules_label: string;
+  shuffle_method: string;
+  shoes_observed: number;
+  shoes_complete: number;
+  avg_penetration_pct: number | null;
+  avg_shoe_duration_s: number | null;
+  rounds_observed: number;
+  valid_rounds: number;
+  tc_histogram: TcBucket[];
+  /** fraction 0..1 of valid rounds with TC > 0 */
+  freq_tc_positive: number | null;
+  freq_positive_advantage: number | null;
+  break_even_tc: number | null;
+  observed_hours: number;
+  hands_per_hour: number | null;
+  shuffles_per_hour: number | null;
+  cards_counted: number;
+  cards_missed: number;
+  cards_flagged: number;
+  recognition_accuracy_proxy: number | null;
+  paper?: TablePaperStats;
+  verdict: AnalyticsVerdict | string;
+  verdict_reasons: string[];
 }
 
 export interface AnalyticsOverall {
-  tables?: number;
-  shoes?: number;
-  rounds?: number;
-  cards?: number;
-  avg_penetration_pct?: number | null;
-  freq_tc_positive?: number | null;
-  freq_advantage_positive?: number | null;
-  tc_distribution?: TcBucket[];
-  recognition_accuracy?: number | null;
+  tables: number;
+  verdicts: Record<string, number>;
+  rounds_observed: number;
+  valid_rounds: number;
+  freq_positive_advantage: number | null;
+  observed_hours: number;
+  cards_counted: number;
+  cards_missed: number;
+  recognition_accuracy_proxy: number | null;
+  paper_ev_total: number;
+  paper_realised: number;
 }
 
 export interface AnalyticsSummary {
   tables: TableAnalytics[];
   overall: AnalyticsOverall;
+  /** "memory" or "database" */
+  source?: string;
 }
 
 export type ExportKind = "shoes" | "cards" | "history" | "paper" | "alerts" | "tables";
 
+/** GET /api/ev/models entry (bjradar.ev.advantage.AdvantageModel.calibration_status). */
 export interface EvModelStatus {
-  rules_key?: string;
-  rules_label?: string;
-  system?: string;
-  calibrated?: boolean;
-  method?: "analytic" | "monte_carlo";
-  base_edge?: number;
-  slope?: number;
-  rounds?: number;
+  rules_key: string;
+  rules_label: string;
+  system: string;
+  calibrated: boolean;
+  rounds: number | null;
+  base_edge: number;
+  slope: number;
+  penetration: number | null;
+  created_ts: number | null;
+  break_even_tc: number | null;
 }
 
 // ---------------------------------------------------------------- websocket

@@ -24,7 +24,6 @@ export function useApi<T>(
   const [loading, setLoading] = useState(true);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const ctrl = useRef<AbortController | null>(null);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const fetchRef = useCallback(fetcher, deps);
 
   const reload = useCallback(async () => {

@@ -138,7 +138,7 @@ export function EvCurveChart({
     <ResponsiveContainer width="100%" height={height}>
       <ComposedChart data={data} margin={{ top: 8, right: 12, bottom: 0, left: -4 }}>
         <CartesianGrid vertical={false} />
-        <XAxis dataKey="tc" {...AXIS} type="number" domain={["dataMin", "dataMax"]} tickFormatter={(v: number) => fmtSigned(v, 0)} />
+        <XAxis dataKey="tc" {...AXIS} type="number" domain={["dataMin", "dataMax"]} ticks={evTicks(curve)} tickFormatter={(v: number) => fmtSigned(v, 0)} />
         <YAxis {...AXIS} width={52} tickFormatter={(v: number) => fmtSignedPct(v, 1)} />
         <ReferenceLine y={0} stroke={COLORS.fgMute} strokeDasharray="3 3" />
         {breakEvenTc !== null && breakEvenTc !== undefined ? (
@@ -161,6 +161,16 @@ export function EvCurveChart({
       </ComposedChart>
     </ResponsiveContainer>
   );
+}
+
+/** Even integer ticks across the curve's TC range. */
+function evTicks(curve: AdvantageCurvePoint[]): number[] {
+  if (!curve.length) return [];
+  const lo = Math.ceil(Math.min(...curve.map((p) => p.tc)) / 2) * 2;
+  const hi = Math.floor(Math.max(...curve.map((p) => p.tc)) / 2) * 2;
+  const out: number[] = [];
+  for (let t = lo; t <= hi; t += 2) out.push(t);
+  return out;
 }
 
 /** Linear interpolation of the EV curve at `tc` (clamped). */
@@ -191,6 +201,30 @@ export function compositionColor(rank: string, rich: number): string {
 
 export const COMPOSITION_RANKS: CompositionRank[] = ["2", "3", "4", "5", "6", "7", "8", "9", "T", "A"];
 
+/** Per-rank composition rows: remaining vs initial, and surplus vs a neutral (proportional) shoe. */
+export function compositionRows(remaining: Partial<Record<CompositionRank, number>>, decks: number) {
+  const totalRemaining = COMPOSITION_RANKS.reduce((a, r) => a + (remaining[r] ?? 0), 0);
+  const share = totalRemaining / (52 * decks);
+  return COMPOSITION_RANKS.map((r) => {
+    const initial = (r === "T" ? 16 : 4) * decks;
+    const rem = remaining[r] ?? 0;
+    const expected = initial * share;
+    return {
+      rank: r === "T" ? "10" : r,
+      initial,
+      remaining: rem,
+      pctRemaining: initial ? rem / initial : 0,
+      expected,
+      rich: rem - expected,
+    };
+  });
+}
+
+/**
+ * Remaining share of each rank vs its initial count. The dashed line is the
+ * share of the whole shoe remaining: bars above it are ranks the remaining
+ * shoe is rich in (green = favourable for the player, red = unfavourable).
+ */
 export function CompositionChart({
   remaining,
   decks,
@@ -200,32 +234,70 @@ export function CompositionChart({
   decks: number;
   height?: number;
 }) {
-  const totalRemaining = COMPOSITION_RANKS.reduce((a, r) => a + (remaining[r] ?? 0), 0);
-  const data = COMPOSITION_RANKS.map((r) => {
-    const initial = (r === "T" ? 16 : 4) * decks;
-    const rem = remaining[r] ?? 0;
-    const expected = totalRemaining > 0 ? (initial / (52 * decks)) * totalRemaining : 0;
-    return { rank: r === "T" ? "10" : r, initial, remaining: rem, pctRemaining: initial ? rem / initial : 0, rich: rem - expected };
-  });
+  const data = compositionRows(remaining, decks);
+  const totalRemaining = data.reduce((a, d) => a + d.remaining, 0);
+  const share = totalRemaining / (52 * decks);
   return (
     <ResponsiveContainer width="100%" height={height}>
-      <BarChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: -12 }} barGap={-14} barCategoryGap="25%">
+      <BarChart data={data} margin={{ top: 14, right: 8, bottom: 0, left: -8 }} barCategoryGap="22%">
         <CartesianGrid vertical={false} />
         <XAxis dataKey="rank" {...AXIS} />
-        <YAxis {...AXIS} width={44} />
+        <YAxis {...AXIS} width={44} domain={[0, 1]} ticks={[0, 0.25, 0.5, 0.75, 1]} tickFormatter={(v: number) => fmtPct(v, 0)} />
+        <ReferenceLine
+          y={share}
+          stroke={COLORS.yellow}
+          strokeDasharray="4 3"
+        />
         <Tooltip
           {...TOOLTIP_STYLE}
-          formatter={(v, name, item) => {
-            const p = (item as { payload?: { pctRemaining: number; rich: number } }).payload;
-            if (name === "Remaining" && p) return [`${v} (${fmtPct(p.pctRemaining, 0)} left, ${fmtSigned(p.rich, 1)} vs neutral)`, "Remaining"];
-            return [String(v), String(name)];
+          labelFormatter={(r) => `Rank ${String(r)}`}
+          formatter={(_v, _n, item) => {
+            const p = (item as { payload?: (typeof data)[number] }).payload;
+            if (!p) return ["", ""];
+            return [`${p.remaining} of ${p.initial} (${fmtPct(p.pctRemaining, 0)}) · ${fmtSigned(p.rich, 1)} vs neutral`, "Remaining"];
           }}
         />
-        <Legend iconSize={8} wrapperStyle={{ fontSize: 11 }} />
-        <Bar dataKey="initial" name="Initial" fill="#1b2430" stroke={COLORS.lineStrong} barSize={22} isAnimationActive={false} />
-        <Bar dataKey="remaining" name="Remaining" barSize={14} isAnimationActive={false}>
+        <Bar dataKey="pctRemaining" name="Remaining" isAnimationActive={false} radius={[1, 1, 0, 0]}>
           {data.map((d) => (
-            <Cell key={d.rank} fill={compositionColor(d.rank, d.rich)} fillOpacity={0.8} />
+            <Cell key={d.rank} fill={compositionColor(d.rank, d.rich)} fillOpacity={0.85} />
+          ))}
+        </Bar>
+      </BarChart>
+    </ResponsiveContainer>
+  );
+}
+
+/** Horizontal bar chart (category on the Y axis) for per-table comparisons. */
+export function HBarChart({
+  data,
+  labelKey,
+  valueKey,
+  name,
+  height,
+  valueFormat,
+  colorFor,
+  domain,
+}: {
+  data: Record<string, number | string>[];
+  labelKey: string;
+  valueKey: string;
+  name: string;
+  height?: number;
+  valueFormat?: (v: number) => string;
+  colorFor?: (row: Record<string, number | string>) => string;
+  domain?: [number, number];
+}) {
+  const h = height ?? Math.max(120, data.length * 22 + 30);
+  return (
+    <ResponsiveContainer width="100%" height={h}>
+      <BarChart data={data} layout="vertical" margin={{ top: 4, right: 16, bottom: 0, left: 4 }} barCategoryGap="22%">
+        <CartesianGrid horizontal={false} />
+        <XAxis type="number" {...AXIS} domain={domain ?? [0, "auto"]} tickFormatter={valueFormat ? (v: number) => valueFormat(v) : undefined} />
+        <YAxis type="category" dataKey={labelKey} {...AXIS} width={130} interval={0} />
+        <Tooltip {...TOOLTIP_STYLE} formatter={(v) => [valueFormat ? valueFormat(Number(v)) : String(v), name]} />
+        <Bar dataKey={valueKey} name={name} isAnimationActive={false}>
+          {data.map((d, i) => (
+            <Cell key={i} fill={colorFor ? colorFor(d) : COLORS.accent} fillOpacity={0.85} />
           ))}
         </Bar>
       </BarChart>

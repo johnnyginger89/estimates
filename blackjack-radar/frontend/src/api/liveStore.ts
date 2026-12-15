@@ -284,7 +284,10 @@ export class LiveStore {
     this.socket = sock;
     sock.onopen = () => {
       if (this.socket !== sock) return;
+      const wasDown = this.state.reconnectAttempt > 0;
       this.stopPolling();
+      // alerts broadcast while the socket was down are only available over REST
+      if (wasDown) void this.loadAlerts();
       this.set({
         ...this.state,
         wsStatus: "open",
@@ -363,7 +366,10 @@ export class LiveStore {
   private startPolling(): void {
     if (this.pollTimer) return;
     void this.pollTables();
-    this.pollTimer = setInterval(() => void this.pollTables(), this.deps.pollTablesMs);
+    this.pollTimer = setInterval(() => {
+      void this.pollTables();
+      void this.loadAlerts();
+    }, this.deps.pollTablesMs);
   }
 
   private stopPolling(): void {

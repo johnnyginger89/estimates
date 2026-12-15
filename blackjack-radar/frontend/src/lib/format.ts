@@ -26,6 +26,24 @@ export function fmtInt(v: number | null | undefined): string {
   return v < 0 && Math.round(v) !== 0 ? `−${s}` : s;
 }
 
+/** Signed integer with thousands separators (+45,794 / −1,203). */
+export function fmtSignedInt(v: number | null | undefined): string {
+  if (!isNum(v)) return DASH;
+  const r = Math.round(v);
+  if (r === 0) return "0";
+  return `${r > 0 ? "+" : "\u2212"}${Math.abs(r).toLocaleString("en-US")}`;
+}
+
+/** Compact number: 1.2k, 3.4M. */
+export function fmtCompact(v: number | null | undefined): string {
+  if (!isNum(v)) return DASH;
+  const a = Math.abs(v);
+  const sign = v < 0 ? "\u2212" : "";
+  if (a >= 1e6) return `${sign}${(a / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M`;
+  if (a >= 1e3) return `${sign}${(a / 1e3).toFixed(a >= 1e4 ? 0 : 1)}k`;
+  return `${sign}${a.toFixed(0)}`;
+}
+
 /** Fraction -> percent (0.0123 -> "1.23%"). */
 export function fmtPct(v: number | null | undefined, digits = 2): string {
   if (!isNum(v)) return DASH;
@@ -53,6 +71,13 @@ export function fmtMoney(v: number | null | undefined, currency = "", digits?: n
   const abs = Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
   const sym = CURRENCY_SYMBOL[currency] ?? (currency ? `${currency} ` : "");
   return `${v < 0 ? "−" : ""}${sym}${abs}`;
+}
+
+/** Money with an explicit sign for non-zero values: +1,234, −56.50, 0. */
+export function fmtSignedMoney(v: number | null | undefined, currency = "", digits?: number): string {
+  if (!isNum(v)) return DASH;
+  const s = fmtMoney(v, currency, digits);
+  return v > 0 && !/^[0.,]*$/.test(s.replace(/[^\d.,]/g, "")) ? `+${s}` : s;
 }
 
 /** Compact age: 0.4s, 12s, 3m 05s, 2h 10m. */

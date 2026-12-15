@@ -24,8 +24,8 @@ function Grid({ title, rows, upcards }: { title: string; rows: Record<string, St
       <caption className="text-left label pb-1">{title}</caption>
       <thead>
         <tr>
-          <th scope="col" className="px-1 h-5 text-fg-mute text-left font-semibold w-10">
-            P \ D
+          <th scope="col" className="px-1 h-5 text-fg-mute text-left font-semibold w-11 whitespace-nowrap" title="Player hand \ dealer up card">
+            P\D
           </th>
           {upcards.map((u) => (
             <th key={u} scope="col" className="w-[30px] h-5 text-fg-dim font-semibold text-center">
@@ -45,7 +45,7 @@ function Grid({ title, rows, upcards }: { title: string; rows: Record<string, St
               return (
                 <td
                   key={i}
-                  className="text-center h-[19px] border border-ink-950 font-semibold"
+                  className="text-center h-[19px] w-[28px] border border-ink-950 font-semibold"
                   style={{ background: s.bg, color: s.fg }}
                   title={`${hand} vs ${upcards[i] ?? "?"}: ${c}`}
                 >
@@ -63,12 +63,10 @@ function Grid({ title, rows, upcards }: { title: string; rows: Record<string, St
 export function StrategyGrid({ chart, className }: { chart: StrategyChart; className?: string }) {
   return (
     <div className={cx("flex flex-col gap-3", className)}>
-      <div className="flex flex-wrap gap-6 items-start">
+      <div className="flex flex-wrap gap-x-6 gap-y-4 items-start">
         <Grid title="Hard totals" rows={chart.hard} upcards={chart.upcards} />
-        <div className="flex flex-col gap-4">
-          <Grid title="Soft totals" rows={chart.soft} upcards={chart.upcards} />
-          <Grid title="Pairs" rows={chart.pairs} upcards={chart.upcards} />
-        </div>
+        <Grid title="Soft totals" rows={chart.soft} upcards={chart.upcards} />
+        <Grid title="Pairs" rows={chart.pairs} upcards={chart.upcards} />
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
         {Object.entries(chart.legend).map(([code, text]) => {

@@ -102,6 +102,28 @@ class DesktopChannel(AlertChannel):
             return False
 
 
+class _RedactFilter(logging.Filter):
+    """Removes a secret from log records of third-party loggers (httpx logs request URLs,
+    and the Telegram Bot API puts the bot token in the URL path)."""
+
+    def __init__(self, secret: str) -> None:
+        super().__init__()
+        self.secret = secret
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # pragma: no cover - malformed record
+            return True
+        if self.secret in msg:
+            record.msg = msg.replace(self.secret, "***")
+            record.args = None
+        return True
+
+
+_HTTP_LOGGERS = ("httpx", "httpcore")
+
+
 class TelegramChannel(AlertChannel):
     """Telegram Bot API ``sendMessage`` (only when token and chat id are configured)."""
 
@@ -120,6 +142,11 @@ class TelegramChannel(AlertChannel):
         self.chat_id = chat_id or None
         self._client = httpx.AsyncClient(transport=transport, timeout=timeout) if self.available else None
         self.last_error: Optional[str] = None
+        self._log_filter: Optional[_RedactFilter] = None
+        if self._token:
+            self._log_filter = _RedactFilter(self._token)
+            for name in _HTTP_LOGGERS:
+                logging.getLogger(name).addFilter(self._log_filter)
 
     @property
     def available(self) -> bool:
@@ -159,6 +186,11 @@ class TelegramChannel(AlertChannel):
     async def close(self) -> None:
         if self._client is not None:
             await self._client.aclose()
+            self._client = None
+        if self._log_filter is not None:
+            for name in _HTTP_LOGGERS:
+                logging.getLogger(name).removeFilter(self._log_filter)
+            self._log_filter = None
 
 
 SendFn = Callable[[dict], Awaitable[bool]]

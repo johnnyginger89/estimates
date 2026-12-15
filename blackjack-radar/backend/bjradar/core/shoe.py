@@ -699,14 +699,16 @@ class ShoeTracker:
         combined = self._combined_evidence()
         if combined < self.config.shuffle_confirm_threshold:
             return
-        carry_round: Optional[tuple[str, Optional[float]]] = None
         if self.round_open:
             if any(k[0] == self.current_round for k in self.slots):
                 # A shoe cannot change in the middle of a round: wait until the round is over
-                # (RoundEnded, a betting/shuffling phase, or the next round's start).
+                # (RoundEnded, a betting phase, or the next round's start).
                 return
-            # The open round has no cards yet: it is the first round of the new shoe.
-            carry_round = (self.current_round, self.round_started_ts)
+            # The open round has no cards: forget it. If its cards do arrive later they start
+            # the round afresh in the new shoe (it is not treated as a previous-shoe round).
+            self.round_ids.discard(self.current_round)
+            self.rounds_in_shoe = max(self.rounds_in_shoe - 1, 0)
+            self.round_open = False
         evidence = sorted({k for k, _ in self.pending_evidence} | ({ShuffleEvidenceKind.CUT_CARD.value} if self.cut_card_seen else set()))
         burned = max(burned, self.pending_burned)
         source_id = self.pending_source_id
@@ -724,15 +726,6 @@ class ShoeTracker:
         keep_unsupported = Issue.UNSUPPORTED_SHUFFLE in self.issues or self.detected_every_round
         self.issues = {Issue.UNSUPPORTED_SHUFFLE} if keep_unsupported else set()
         self._start_shoe(confirmed=True, ts=ts, evidence=evidence, burned=burned, source_shoe_id=source_id)
-        if carry_round is not None and carry_round[0] is not None:
-            rid, rts = carry_round
-            self.round_ids.add(rid)
-            self.current_round = rid
-            self.round_open = True
-            self.round_started_ts = rts
-            self.first_round_ts = rts
-            self.rounds_in_shoe = 1
-            self.shoe_record.rounds = 1
         self._record_history(ts, None, "new_shoe")
         notices.append(
             Notice(

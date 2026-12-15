@@ -1,4 +1,4 @@
-"""Async persistence: SQLAlchemy 2 models (:mod:`.models`) and the :class:`~.repository.Store` repository."""
+"""Persistence: SQLAlchemy 2 models (:mod:`.models`) and the :class:`~.repository.Store` repository."""
 
 from .repository import Store, redact_url
 

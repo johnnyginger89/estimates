@@ -7,6 +7,7 @@
 import type {
   Alert,
   AlertConfig,
+  AlertTestResult,
   AnalyticsSummary,
   AppSettings,
   BettingConfig,
@@ -19,6 +20,7 @@ import type {
   SimConfig,
   SimRun,
   SimRunAccepted,
+  SimRunListItem,
   SystemStats,
   TableDetail,
   TableRow,
@@ -123,12 +125,12 @@ export const api = {
   alerts: (limit = 200, signal?: AbortSignal) => get<Alert[]>(`/api/alerts?limit=${limit}`, signal),
   alertConfig: (signal?: AbortSignal) => get<AlertConfig>("/api/alerts/config", signal),
   saveAlertConfig: (c: AlertConfig) => send<AlertConfig>("PUT", "/api/alerts/config", c),
-  testAlert: () => send<unknown>("POST", "/api/alerts/test"),
+  testAlert: () => send<AlertTestResult>("POST", "/api/alerts/test"),
 
   runSimulation: (cfg: Partial<SimConfig>) => send<SimRunAccepted>("POST", "/api/sim/run", cfg),
   comparePenetration: (cfg: Partial<SimConfig>, penetrations: number[]) =>
     send<SimRunAccepted>("POST", "/api/sim/compare-penetration", { config: cfg, penetrations }),
-  simRuns: (signal?: AbortSignal) => get<SimRun[]>("/api/sim/runs", signal),
+  simRuns: (signal?: AbortSignal) => get<SimRunListItem[]>("/api/sim/runs", signal),
   simRun: (id: string, signal?: AbortSignal) => get<SimRun>(`/api/sim/runs/${encodeURIComponent(id)}`, signal),
 
   paperSummary: (signal?: AbortSignal) => get<PaperSummary>("/api/paper/summary", signal),

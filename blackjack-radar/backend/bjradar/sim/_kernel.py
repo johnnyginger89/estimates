@@ -504,7 +504,9 @@ def play_round(shoe, pos, st, params, rank, devs, tags, ws, wf, out):
         d_hard += hole
         d_ace = d_ace or hole == 1
         dealer_played = True
-    elif any_live or any_bj_pending:
+    elif any_live or any_bj_pending or ins > 0.0:
+        # (a pending insurance bet must be settled against the dealer's second card even
+        # when every player hand has busted or surrendered)
         hole, pos = draw(shoe, pos, st, tags, True)
         d_hard += hole
         d_ace = d_ace or hole == 1

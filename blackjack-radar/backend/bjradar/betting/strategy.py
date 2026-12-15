@@ -128,6 +128,13 @@ def _money(x: float) -> str:
     return f"{x:,.2f}"
 
 
+def _finite(x) -> bool:
+    try:
+        return math.isfinite(float(x))
+    except (TypeError, ValueError):
+        return False
+
+
 def suggest_wager(
     cfg: BettingConfig,
     estimate: AdvantageEstimate,
@@ -142,6 +149,28 @@ def suggest_wager(
     """Suggest a hypothetical wager for the next round (see module docstring)."""
     blocked: list[str] = []
     notes: list[str] = []
+    # Every numeric input must be a finite number: NaN compares False with everything and
+    # would silently pass the gates below.
+    numeric = {
+        "true count": true_count,
+        "count confidence": confidence,
+        "table minimum": table_min if table_min is not None else 0.0,
+        "table maximum": table_max if table_max is not None else 0.0,
+        "session P&L": session_pnl,
+        "daily P&L": daily_pnl,
+        "advantage estimate": estimate.mean,
+        "advantage lower bound": estimate.lo,
+    }
+    bad = [name for name, v in numeric.items() if v is not None and not _finite(v)]
+    if bad:
+        return WagerSuggestion(
+            amount=0.0,
+            units=0.0,
+            model=cfg.model,
+            blocked_reasons=[f"Invalid (non-finite) input: {', '.join(bad)}"],
+            kelly_optimal=0.0,
+            notes=notes,
+        )
     adv = float(estimate.mean)
     var = cfg.variance_per_round
     kelly_opt = cfg.bankroll * adv / var if adv > 0 and cfg.bankroll > 0 else 0.0
@@ -160,9 +189,9 @@ def suggest_wager(
             blocked.append(f"Advantage estimate classified '{estimate.classification}', not recommendable")
     if true_count is None:
         blocked.append("No true count available")
-    elif true_count < cfg.min_true_count:
+    elif not true_count >= cfg.min_true_count:
         blocked.append(f"True count {true_count:+.2f} below the minimum {cfg.min_true_count:+.2f}")
-    if confidence < cfg.min_confidence:
+    if confidence is None or not confidence >= cfg.min_confidence:
         blocked.append(f"Count confidence {confidence:.2f} below the minimum {cfg.min_confidence:.2f}")
     if cfg.max_session_loss is not None and session_pnl <= -cfg.max_session_loss:
         blocked.append(f"Session loss stop reached ({_money(session_pnl)} <= -{_money(cfg.max_session_loss)})")

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Optional
@@ -213,6 +214,9 @@ class CountSnapshot:
         return d
 
 
+BURN_ROUND_ID = "shoe-start"
+
+
 def _seat_key(seat: Any) -> str:
     return str(seat)
 
@@ -251,6 +255,8 @@ class ShoeTracker:
         self.detected_every_round = False
         self.consecutive_short_shoes = 0
         self.total_duplicates = 0
+        #: round ids of the two previous shoes (late events for them must not leak into the current shoe)
+        self._old_round_ids: deque[set[str]] = deque(maxlen=2)
         self._start_shoe(confirmed=joined_at_shoe_start, ts=None, evidence=["initial"] if joined_at_shoe_start else [])
         if not joined_at_shoe_start:
             self.issues.add(Issue.MID_SHOE_START)
@@ -258,7 +264,18 @@ class ShoeTracker:
             self.issues.add(Issue.UNSUPPORTED_SHUFFLE)
 
     # ------------------------------------------------------------------ state
-    def _start_shoe(self, *, confirmed: bool, ts: Optional[float], evidence: list[str], burned: int = 0) -> None:
+    def _start_shoe(
+        self,
+        *,
+        confirmed: bool,
+        ts: Optional[float],
+        evidence: list[str],
+        burned: int = 0,
+        source_shoe_id: Optional[str] = None,
+    ) -> None:
+        prev_ids = getattr(self, "round_ids", None)
+        if prev_ids:
+            self._old_round_ids.append(set(prev_ids) - {BURN_ROUND_ID})
         self.shoe_number += 1
         self.shoe_id = f"{self.table_id}#S{self.shoe_number}"
         self.slots: dict[tuple, CardSlot] = {}
@@ -274,7 +291,16 @@ class ShoeTracker:
         self.rounds_in_shoe = 0
         self.round_ids: set[str] = set()
         self.current_round: Optional[str] = None
+        self.round_open = False
+        self.round_started_ts: Optional[float] = None
+        self.first_round_ts: Optional[float] = None
+        self.source_shoe_id: Optional[str] = source_shoe_id
+        self.pending_source_id: Optional[str] = None
+        self.pending_burned = 0
+        #: provider card counter at a round end that exceeded the cards we accounted for
+        self.unaccounted_reported: Optional[int] = None
         self.cut_card_seen = False
+        self.cut_card_conf = 0.0
         self.cut_card_round: Optional[str] = None
         self.pending_evidence: list[tuple[str, float]] = []
         self.duplicates_suppressed = 0
@@ -305,9 +331,28 @@ class ShoeTracker:
     def total_cards(self) -> int:
         return self.rules.decks * 52
 
+    def _own_cards(self) -> int:
+        return self.n_counted + self.n_unseen + self.n_missed
+
     def cards_removed(self) -> int:
-        own = self.n_counted + self.n_unseen + self.n_missed
-        return max(own, self.reported_cards_dealt)
+        return max(self._own_cards(), self.reported_cards_dealt)
+
+    def _check_unaccounted(self, round_id: Optional[str]) -> None:
+        """At a round end, cards the provider says were dealt must all be accounted for.
+
+        Only meaningful after a confirmed shuffle (mid-shoe, the provider's counter also
+        includes cards dealt before we joined)."""
+        if not self.shoe_record.confirmed_start:
+            return
+        own = self._own_cards()
+        if self.reported_cards_dealt > own:
+            self.unaccounted_reported = self.reported_cards_dealt
+            self._error(
+                "missed",
+                f"provider reports {self.reported_cards_dealt} cards dealt; only {own} accounted for",
+                round_id=round_id,
+            )
+            self._sync_missed_issue()
 
     # ------------------------------------------------------------------ apply
     def apply(self, event) -> list[Notice]:
@@ -355,10 +400,33 @@ class ShoeTracker:
 
     # ------------------------------------------------------------------ handlers
     def _on_shoe_started(self, e: ShoeStarted, notices: list[Notice]) -> None:
-        kinds = [k.value for k in e.evidence] or [ShuffleEvidenceKind.NEW_SHOE_INDICATOR.value]
-        for k in kinds:
-            self.pending_evidence.append((k, e.confidence))
-        self._maybe_confirm_shuffle(e.ts, notices, burned=e.cards_burned)
+        sid = e.source_shoe_id
+        if sid is not None and sid == self.source_shoe_id:
+            self.total_duplicates += 1
+            return  # re-delivered announcement of the shoe we are already in
+        if self._fresh_confirmed_shoe():
+            # Describes the shuffle that started this (still empty) shoe.
+            if sid is not None and self.source_shoe_id is None:
+                self.source_shoe_id = sid
+            return
+        if self.shoe_record.confirmed_start and self.first_round_ts is not None and e.ts < self.first_round_ts:
+            # Late announcement of the shuffle that started the current shoe.
+            if sid is not None and self.source_shoe_id is None:
+                self.source_shoe_id = sid
+            self.total_duplicates += 1
+            return
+        if self.round_started_ts is not None and e.ts < self.round_started_ts:
+            # A new shoe began before the round already being counted: the cards since then
+            # cannot be attributed to the right shoe. Never guess - wait for the next shoe.
+            self.issues.add(Issue.UNCONFIRMED_SHUFFLE)
+            self._error("shuffle", "new-shoe announcement arrived after cards of the new shoe were counted")
+            return
+        # One announcement is one piece of evidence, however many kinds it lists.
+        self.pending_evidence.append((ShuffleEvidenceKind.NEW_SHOE_INDICATOR.value, e.confidence))
+        if sid is not None:
+            self.pending_source_id = sid
+        self.pending_burned = max(self.pending_burned, int(e.cards_burned or 0))
+        self._maybe_confirm_shuffle(e.ts, notices)
 
     def _fresh_confirmed_shoe(self) -> bool:
         """A confirmed shoe in which no round has started yet.
@@ -374,54 +442,100 @@ class ShoeTracker:
         if self._fresh_confirmed_shoe():
             return
         if e.kind is ShuffleEvidenceKind.CUT_CARD:
-            self.cut_card_seen = True
-            self.cut_card_round = self.current_round
-            notices.append(Notice("cut_card", self.table_id, "cut card reached; shoe ends after this round"))
+            # The cut card means "the shoe ends after this round", not "a shuffle happened".
+            # It arms the check at the next round start (see _begin_round) and only supports
+            # other shuffle evidence (see _combined_evidence); it never confirms a shoe alone.
+            if not self.cut_card_seen:
+                self.cut_card_seen = True
+                self.cut_card_round = self.current_round if self.round_open else None
+                notices.append(Notice("cut_card", self.table_id, "cut card reached; shoe ends after this round"))
+            self.cut_card_conf = max(self.cut_card_conf, e.confidence)
+            self._maybe_confirm_shuffle(e.ts, notices)
+            return
         self.pending_evidence.append((e.kind.value, e.confidence))
         self._maybe_confirm_shuffle(e.ts, notices)
 
     def _on_phase_changed(self, e: PhaseChanged, notices: list[Notice]) -> None:
         self.phase = e.phase
+        if e.phase is GamePhase.BETTING:
+            self.round_open = False  # bets are taken only between rounds
         if e.phase is GamePhase.SHUFFLING and not self._fresh_confirmed_shoe():
             self.pending_evidence.append((ShuffleEvidenceKind.PHASE_CHANGE.value, self.phase_shuffle_confidence))
-            self._maybe_confirm_shuffle(e.ts, notices)
+        self._maybe_confirm_shuffle(e.ts, notices)
 
-    def _on_round_started(self, e: RoundStarted, notices: list[Notice]) -> None:
-        if e.round_id in self.round_ids:
-            return  # duplicate round start
-        # A new round with unresolved shuffle evidence or after the cut-card round
+    def _is_late(self, round_id: str, ts: Optional[float]) -> bool:
+        """Event about a round of a previous shoe (arrived after the new shoe was confirmed)."""
+        if round_id == BURN_ROUND_ID:
+            return False
+        started = self.shoe_record.started_ts
+        if started is not None and ts is not None and ts < started and round_id not in self.round_ids:
+            return True
+        return round_id not in self.round_ids and any(round_id in ids for ids in self._old_round_ids)
+
+    def _drop_late(self, round_id: str, what: str) -> None:
+        self._error("late_event", f"{what} for round {round_id} of a previous shoe ignored", round_id=round_id)
+
+    def _begin_round(self, round_id: str, ts: float, notices: list[Notice]) -> None:
+        # Whatever round was open is over: deferred shuffle evidence may now confirm a new shoe.
+        self.round_open = False
+        self._maybe_confirm_shuffle(ts, notices)
         combined = self._combined_evidence()
-        cut_card_passed = self.cut_card_seen and self.cut_card_round is not None and self.cut_card_round != e.round_id
-        if self.pending_evidence and combined >= 0.5 or cut_card_passed:
+        cut_card_passed = self.cut_card_seen and self.cut_card_round != round_id
+        if (self.pending_evidence and combined >= 0.5) or cut_card_passed:
             self.issues.add(Issue.UNCONFIRMED_SHUFFLE)
             self._error(
                 "shuffle",
                 "new round started after shuffle evidence/cut card without a confirmed new shoe "
                 f"(evidence {combined:.2f})",
-                round_id=e.round_id,
+                round_id=round_id,
             )
             # Evidence is consumed; wait for the next confirmed shoe
         self.pending_evidence = []
-        self.cut_card_seen = self.cut_card_seen and not cut_card_passed
-        self.round_ids.add(e.round_id)
-        self.current_round = e.round_id
+        self.pending_source_id = None
+        self.pending_burned = 0
+        if cut_card_passed:
+            self.cut_card_seen = False
+            self.cut_card_conf = 0.0
+            self.cut_card_round = None
+        self.round_ids.add(round_id)
+        self.current_round = round_id
+        self.round_open = True
+        self.round_started_ts = ts
+        if self.first_round_ts is None:
+            self.first_round_ts = ts
         self.rounds_in_shoe += 1
         self.shoe_record.rounds = self.rounds_in_shoe
         self.phase = GamePhase.DEALING
 
+    def _on_round_started(self, e: RoundStarted, notices: list[Notice]) -> None:
+        if e.round_id in self.round_ids:
+            return  # duplicate round start (or the round's cards arrived first)
+        started = self.shoe_record.started_ts
+        if started is not None and e.ts < started:
+            self._drop_late(e.round_id, "round start")
+            return
+        self._begin_round(e.round_id, e.ts, notices)
+
     def _on_round_ended(self, e: RoundEnded, notices: list[Notice]) -> None:
+        if self._is_late(e.round_id, e.ts):
+            self._drop_late(e.round_id, "round end")
+            return
         self.phase = GamePhase.SETTLING
+        if e.round_id == self.current_round:
+            self.round_open = False
+        self._check_unaccounted(e.round_id)
         self._record_history(e.ts, e.round_id, "round_end")
+        self._maybe_confirm_shuffle(e.ts, notices)
 
     def _on_card_observed(self, e: CardObserved, notices: list[Notice]) -> None:
+        if self._is_late(e.round_id, e.ts):
+            self._drop_late(e.round_id, "card")
+            return
+        if e.round_id not in self.round_ids and e.round_id != BURN_ROUND_ID:
+            # card for a round we never saw start: register the round (same checks as RoundStarted)
+            self._begin_round(e.round_id, e.ts, notices)
         key = self._resolve_key(e.round_id, e.seat, e.hand, e.position)
         slot = self.slots.get(key)
-        if e.round_id not in self.round_ids and e.round_id != "shoe-start":
-            # card for a round we never saw start: register the round implicitly
-            self.round_ids.add(e.round_id)
-            self.rounds_in_shoe += 1
-            self.shoe_record.rounds = self.rounds_in_shoe
-            self.current_round = e.round_id
 
         if slot is None:
             if e.rank is None:
@@ -461,6 +575,11 @@ class ShoeTracker:
         self._count_into_slot(slot, e.rank, e.confidence, e.ts)
 
     def _on_card_missed(self, e: CardMissed, notices: list[Notice]) -> None:
+        if self._is_late(e.round_id, e.ts):
+            self._drop_late(e.round_id, "missed-card report")
+            return
+        if e.round_id not in self.round_ids and e.round_id != BURN_ROUND_ID:
+            self._begin_round(e.round_id, e.ts, notices)
         key = self._resolve_key(e.round_id, e.seat, e.hand, e.position)
         slot = self.slots.get(key)
         if slot is None:
@@ -474,17 +593,51 @@ class ShoeTracker:
         # already counted or already missed: nothing to do
 
     def _on_hand_split(self, e: HandSplit, notices: list[Notice]) -> None:
+        if self._is_late(e.round_id, e.ts):
+            self._drop_late(e.round_id, "split")
+            return
         old = (e.round_id, _seat_key(e.seat), e.from_hand, 1)
         new = (e.round_id, _seat_key(e.seat), e.new_hand, 0)
-        old = self.aliases.get(old, old)
         slot = self.slots.pop(old, None)
         if slot is None:
             return
-        slot.hand, slot.position = e.new_hand, 0
-        self.slots[new] = slot
-        self.aliases.pop(new, None)
+        existing = self.slots.get(new)
+        if existing is None:
+            slot.hand, slot.position = e.new_hand, 0
+            self.slots[new] = slot
+            return
+        # The moved card was already reported under its new hand: both slots are the same
+        # physical card. Keep exactly one.
+        if existing.state is SlotState.COUNTED and slot.state is SlotState.COUNTED:
+            if RANK_TO_INDEX[existing.rank] != RANK_TO_INDEX[slot.rank]:
+                self.issues.add(Issue.CONFLICT)
+                self._error("conflict", f"split card {slot.uid}: {slot.rank} vs {existing.rank}", existing.uid, e.round_id)
+            else:
+                self.duplicates_suppressed += 1
+                self.total_duplicates += 1
+            self._drop_slot(slot)
+        elif existing.state is not SlotState.COUNTED and slot.state is SlotState.COUNTED:
+            self._drop_slot(existing)
+            slot.hand, slot.position = e.new_hand, 0
+            slot.uid = self._uid(new)
+            self.slots[new] = slot
+        else:
+            self._drop_slot(slot)
 
     def _on_round_reconciled(self, e: RoundReconciled, notices: list[Notice]) -> None:
+        if e.round_id not in self.round_ids:
+            if any(e.round_id in ids for ids in self._old_round_ids):
+                self._drop_late(e.round_id, "round history")
+                return
+            started = self.shoe_record.started_ts
+            if started is not None and e.ts < started:
+                self._drop_late(e.round_id, "round history")
+                return
+            # A round of the current shoe we never saw at all: its authoritative history
+            # fills it in (it is in the past, so no round-start checks apply).
+            self.round_ids.add(e.round_id)
+            self.rounds_in_shoe += 1
+            self.shoe_record.rounds = self.rounds_in_shoe
         for c in e.cards:
             key = self._resolve_key(e.round_id, c["seat"], int(c.get("hand", 0)), int(c["position"]))
             rank = c.get("rank")
@@ -503,6 +656,9 @@ class ShoeTracker:
                     self._error("corrected", f"{slot.uid} corrected to {rank} by round history", slot.uid, e.round_id)
                 continue
             self._count_into_slot(slot, rank, 1.0, e.ts)
+        if self.unaccounted_reported is not None and self._own_cards() >= self.unaccounted_reported:
+            self.unaccounted_reported = None
+            self._sync_missed_issue()
         self._record_history(e.ts, e.round_id, "reconciled")
 
     def _on_connection_lost(self, e: ConnectionLost, notices: list[Notice]) -> None:
@@ -529,15 +685,31 @@ class ShoeTracker:
         for kind, conf in self.pending_evidence:
             # repeated evidence of the same kind is not independent: keep the max
             seen[kind] = max(seen.get(kind, 0.0), conf)
+        if not seen:
+            return 0.0
+        if self.cut_card_seen:
+            seen.setdefault(ShuffleEvidenceKind.CUT_CARD.value, self.cut_card_conf)
         for conf in seen.values():
             p_not *= 1.0 - conf
         return 1.0 - p_not
 
     def _maybe_confirm_shuffle(self, ts: float, notices: list[Notice], burned: int = 0) -> None:
+        if not self.pending_evidence:
+            return
         combined = self._combined_evidence()
         if combined < self.config.shuffle_confirm_threshold:
             return
-        evidence = sorted({k for k, _ in self.pending_evidence})
+        carry_round: Optional[tuple[str, Optional[float]]] = None
+        if self.round_open:
+            if any(k[0] == self.current_round for k in self.slots):
+                # A shoe cannot change in the middle of a round: wait until the round is over
+                # (RoundEnded, a betting/shuffling phase, or the next round's start).
+                return
+            # The open round has no cards yet: it is the first round of the new shoe.
+            carry_round = (self.current_round, self.round_started_ts)
+        evidence = sorted({k for k, _ in self.pending_evidence} | ({ShuffleEvidenceKind.CUT_CARD.value} if self.cut_card_seen else set()))
+        burned = max(burned, self.pending_burned)
+        source_id = self.pending_source_id
         prev = self.shoe_record
         prev_rounds = self.rounds_in_shoe
         self._close_shoe(ts)
@@ -551,7 +723,16 @@ class ShoeTracker:
             self.detected_every_round = True
         keep_unsupported = Issue.UNSUPPORTED_SHUFFLE in self.issues or self.detected_every_round
         self.issues = {Issue.UNSUPPORTED_SHUFFLE} if keep_unsupported else set()
-        self._start_shoe(confirmed=True, ts=ts, evidence=evidence, burned=burned)
+        self._start_shoe(confirmed=True, ts=ts, evidence=evidence, burned=burned, source_shoe_id=source_id)
+        if carry_round is not None and carry_round[0] is not None:
+            rid, rts = carry_round
+            self.round_ids.add(rid)
+            self.current_round = rid
+            self.round_open = True
+            self.round_started_ts = rts
+            self.first_round_ts = rts
+            self.rounds_in_shoe = 1
+            self.shoe_record.rounds = 1
         self._record_history(ts, None, "new_shoe")
         notices.append(
             Notice(
@@ -656,8 +837,19 @@ class ShoeTracker:
         slot.state = SlotState.UNSEEN
         self.n_unseen += 1
 
+    def _drop_slot(self, slot: CardSlot) -> None:
+        """Remove a slot that turned out to duplicate another one."""
+        if slot.state is SlotState.COUNTED:
+            self._uncount(slot)  # -> UNSEEN
+        self._dec_state(slot.state)
+        for k, v in list(self.slots.items()):
+            if v is slot:
+                del self.slots[k]
+        self.card_log = [c for c in self.card_log if c is not slot]
+        self._sync_missed_issue()
+
     def _sync_missed_issue(self) -> None:
-        if self.n_missed > 0:
+        if self.n_missed > 0 or self.unaccounted_reported is not None:
             self.issues.add(Issue.MISSED_CARDS)
         else:
             self.issues.discard(Issue.MISSED_CARDS)

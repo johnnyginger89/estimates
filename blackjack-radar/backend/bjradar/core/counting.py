@@ -169,10 +169,13 @@ def estimate_decks_remaining(cards_remaining: float, method: DeckEstimation | st
     """Decks remaining = estimated physically undealt cards / 52 (optionally rounded)."""
     method = DeckEstimation(method)
     decks = max(cards_remaining, 0) / CARDS_PER_DECK
+    # Rounded estimates round halves *up* (Python's round() would round half to even) and
+    # never go below their own resolution: rounding 26 cards down to 0 decks (then clamped to
+    # 0.25) would quadruple the true count.
     if method is DeckEstimation.HALF_DECK:
-        decks = round(decks * 2) / 2
-    elif method is DeckEstimation.FULL_DECK:
-        decks = float(round(decks))
+        return max(math.floor(decks * 2 + 0.5) / 2, 0.5)
+    if method is DeckEstimation.FULL_DECK:
+        return max(float(math.floor(decks + 0.5)), 1.0)
     return max(decks, MIN_DECKS_REMAINING)
 
 

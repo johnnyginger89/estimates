@@ -483,6 +483,13 @@ def _snap_dict(snapshot: Any) -> dict:
     raise TypeError("snapshot must be a dict or CountSnapshot")
 
 
+def _finite(x: Any) -> bool:
+    try:
+        return x is not None and math.isfinite(float(x))
+    except (TypeError, ValueError):
+        return False
+
+
 def _pct(x: float) -> str:
     return f"{x * 100:+.2f}%"
 
@@ -506,8 +513,10 @@ def estimate_advantage(
     tc = snap.get("true_count_raw")
     if tc is None:
         tc = snap.get("true_count")
-    tc_std = snap.get("true_count_std") or 0.0
-    confidence = float(snap.get("confidence") or 0.0)
+    tc_std_raw = snap.get("true_count_std")
+    tc_std = float(tc_std_raw) if _finite(tc_std_raw) and float(tc_std_raw) >= 0 else 0.0
+    conf_raw = snap.get("confidence")
+    confidence = float(conf_raw) if _finite(conf_raw) else 0.0
 
     grey: list[str] = []
     if status != "valid":
@@ -525,6 +534,18 @@ def estimate_advantage(
         grey.append("Table is disconnected")
     if tc is None:
         grey.append("No true count available")
+    elif not _finite(tc):
+        grey.append("True count is not a finite number")
+        tc = None
+    if not rules.countable:
+        grey.append(
+            f"Shuffle method '{getattr(rules.shuffle_method, 'value', rules.shuffle_method)}' is not a confirmed "
+            "hand-shuffled shoe (could be a continuous shuffler)"
+        )
+    if status == "valid" and not (_finite(tc_std_raw) and float(tc_std_raw) >= 0):
+        grey.append("True-count uncertainty is missing or invalid")
+    if not _finite(conf_raw) or not 0.0 <= float(conf_raw) <= 1.0:
+        grey.append("Count confidence is missing or invalid")
 
     be = model.break_even_tc()
     method = model.method

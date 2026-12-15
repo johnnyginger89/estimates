@@ -97,15 +97,22 @@ class PlaywrightFrameSource:
     viewport size; ``executable_path`` - Chromium binary (auto-detected when ``None``: the
     Playwright-managed build if present, else :func:`find_chromium_executable`);
     ``storage_state`` - optional path to a Playwright storage-state file the *user* created;
-    ``navigation_timeout`` - seconds.
+    ``navigation_timeout`` - seconds; ``max_consecutive_failures`` / ``max_failure_gap_s`` -
+    :meth:`frames` raises :class:`ScreenSourceUnavailable` once that many screenshots in a row
+    failed, or no screenshot succeeded for that long (default ``max(2 s, 3 frame periods)``), so the
+    consumer sees the capture gap (the monitor then applies ``ConnectionLost``) instead of a stream
+    that silently stops producing frames.
     """
 
     def __init__(self, url: str, selector: Optional[str] = None, fps: float = 2.0, headless: bool = True, *,
                  viewport: tuple[int, int] = (1600, 900), executable_path: Optional[str] = None,
                  storage_state: Optional[str] = None, navigation_timeout: float = 30.0,
-                 device_scale_factor: float = 1.0) -> None:
+                 device_scale_factor: float = 1.0, max_consecutive_failures: int = 3,
+                 max_failure_gap_s: Optional[float] = None) -> None:
         if fps <= 0:
             raise ValueError("fps must be > 0")
+        if max_consecutive_failures < 1:
+            raise ValueError("max_consecutive_failures must be >= 1")
         self.url = url
         self.selector = selector
         self.fps = float(fps)
@@ -120,8 +127,11 @@ class PlaywrightFrameSource:
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        self.max_consecutive_failures = int(max_consecutive_failures)
+        self.max_failure_gap_s = float(max_failure_gap_s) if max_failure_gap_s is not None else max(2.0, 3.0 / self.fps)
         self.frames_captured = 0
         self.capture_errors = 0
+        self.consecutive_errors = 0
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -204,22 +214,35 @@ class PlaywrightFrameSource:
 
     async def frames(self, max_frames: Optional[int] = None,
                      duration: Optional[float] = None) -> AsyncIterator[tuple[float, np.ndarray]]:
-        """Yield ``(timestamp, frame)`` at ``fps`` until ``max_frames`` / ``duration`` (or forever)."""
+        """Yield ``(timestamp, frame)`` at ``fps`` until ``max_frames`` / ``duration`` (or forever).
+
+        A failed screenshot is retried at the next frame time; ``max_consecutive_failures`` failures
+        in a row, or ``max_failure_gap_s`` without a good frame, raise :class:`ScreenSourceUnavailable`
+        (cards dealt while nothing was captured would otherwise be lost without any signal).
+        """
         period = 1.0 / self.fps
         start = time.monotonic()
         n = 0
         next_t = start
+        last_good = start
+        self.consecutive_errors = 0
         while (max_frames is None or n < max_frames) and (duration is None or time.monotonic() - start < duration):
             ts = time.time()
             try:
                 frame = await self.capture()
             except Exception as exc:
                 self.capture_errors += 1
+                self.consecutive_errors += 1
                 log.warning("screenshot failed: %s", exc)
-                if self.capture_errors > 10 and self.frames_captured == 0:
-                    raise ScreenSourceUnavailable(f"screenshots keep failing: {exc}") from exc
+                gap = time.monotonic() - last_good
+                if self.consecutive_errors >= self.max_consecutive_failures or gap >= self.max_failure_gap_s:
+                    raise ScreenSourceUnavailable(
+                        f"screenshots failing ({self.consecutive_errors} in a row, no frame for {gap:.1f} s): {exc}"
+                    ) from exc
                 frame = None
             if frame is not None:
+                self.consecutive_errors = 0
+                last_good = time.monotonic()
                 n += 1
                 yield ts, frame
             next_t += period

@@ -241,7 +241,8 @@ def test_burn_card_uses_shoe_start_round_and_is_forgotten():
     assert len(obs) == 1, "a burn card that stays put (short dropouts) is reported once"
     assert (obs[0].round_id, obs[0].seat, obs[0].position, obs[0].role) == ("shoe-start", "burn", 0, CardRole.BURN)
     assert not any(isinstance(e, RoundStarted) for e in evs)
-    # gone for longer than burn_forget_frames: a card appearing there later is a new burn card
+    # a card appearing at another spot of the burn area later is a new burn card (the old one is remembered
+    # by position until forget_burn_cards, so the same card reappearing is never reported twice)
     evs = run(tr, [[]] * 5 + [[det(bx + 40, by, "J")]] * 3)
     obs2 = observed(evs)
     assert [(o.position, o.rank) for o in obs2] == [(1, "J")]

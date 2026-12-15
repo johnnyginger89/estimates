@@ -7,6 +7,7 @@ Modules:
 * :mod:`.detector` - :class:`CardDetector` / :class:`Detection`
 * :mod:`.layout` - :class:`TableLayout` (regions of interest, seat / hand assignment)
 * :mod:`.tracker` - :class:`FrameTracker` (multi-frame de-duplication -> core events)
+* :mod:`.view` - :class:`TableViewCheck` (is the table in view? empty table vs. camera cut / black frame)
 * :mod:`.ocr` - :class:`BannerDetector` (shuffle / new-shoe banners, cut card)
 * :mod:`.pipeline` - :class:`VisionPipeline`
 * :mod:`.screen_source` - :class:`PlaywrightFrameSource` (optional dependency ``playwright``)
@@ -26,6 +27,7 @@ from .ocr import BannerDetector
 from .pipeline import PipelineStats, VisionPipeline
 from .synth import HandVisual, Occlusion, RenderOptions, TableVisualState, generate_session, preset, render_table
 from .tracker import FrameTracker, TrackerConfig
+from .view import TableViewCheck, ViewCheckConfig
 
 __all__ = [
     "BannerDetector",
@@ -41,9 +43,11 @@ __all__ = [
     "RankClassifier",
     "Rect",
     "RenderOptions",
+    "TableViewCheck",
     "TableVisualState",
     "TableLayout",
     "TrackerConfig",
+    "ViewCheckConfig",
     "VisionPipeline",
     "benchmark",
     "default_layout",

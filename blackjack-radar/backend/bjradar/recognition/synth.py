@@ -958,6 +958,7 @@ def generate_session(
             snap(TableVisualState(banner="NEW SHOE", chips=chip_seats), fps + 2, "new shoe")
             shoe = _Shoe(decks, rng)
             shoe_changes += 1
+            burn_pos = 0  # burn slots are per shoe (the tracker restarts them on a new shoe)
             st = TableVisualState(chips=chip_seats)
             snap(st, 3, "after shuffle")
             do_burn(st)

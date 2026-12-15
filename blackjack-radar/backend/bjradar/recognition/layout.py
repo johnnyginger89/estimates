@@ -105,6 +105,9 @@ class TableLayout:
     card_aspect: float = 1.40
     #: minimum gap (in card widths) between two hands of the same seat
     hand_gap_rel: float = 0.08
+    #: measured horizontal offset between consecutive fanned cards of one hand (in card widths), if
+    #: known; the tracker never merges two detections closer than half of it as one card
+    fan_offset_rel: Optional[float] = None
     name: str = "custom"
     notes: str = ""
     extra: dict = field(default_factory=dict)

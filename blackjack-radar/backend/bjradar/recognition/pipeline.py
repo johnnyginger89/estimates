@@ -6,7 +6,11 @@
    regions (shuffle evidence is emitted before any card of the same frame),
 2. :class:`~bjradar.recognition.detector.CardDetector` on the dealer, seat and
    burn regions of the :class:`~bjradar.recognition.layout.TableLayout`,
-3. :class:`~bjradar.recognition.tracker.FrameTracker` to turn detections into
+3. :class:`~bjradar.recognition.view.TableViewCheck` on frames without table cards:
+   an empty table and a frame that does not show the table at all (black /
+   buffering frame, camera cut, overlay) are different things - only the first
+   may end a round; the second is a capture gap,
+4. :class:`~bjradar.recognition.tracker.FrameTracker` to turn detections into
    de-duplicated :mod:`bjradar.core.events`.
 
 The returned events can be applied directly to a
@@ -28,6 +32,7 @@ from .detector import CardDetector, DetectorConfig
 from .layout import TableLayout, default_layout
 from .ocr import BannerDetector
 from .tracker import FrameTracker, TrackerConfig
+from .view import TableViewCheck, ViewCheckConfig
 
 
 @dataclass
@@ -54,11 +59,13 @@ class VisionPipeline:
     def __init__(self, table_id: str, layout: Optional[TableLayout] = None, classifier: Optional[RankClassifier] = None,
                  *, detector: Optional[CardDetector] = None, detector_config: Optional[DetectorConfig] = None,
                  tracker_config: Optional[TrackerConfig] = None, banners: bool = True,
-                 use_tesseract: Optional[bool] = None, banner_detector: Optional[BannerDetector] = None) -> None:
+                 use_tesseract: Optional[bool] = None, banner_detector: Optional[BannerDetector] = None,
+                 view_check: Optional[ViewCheckConfig] = None) -> None:
         self.table_id = table_id
         self.layout = layout or default_layout()
         self.detector = detector or CardDetector(classifier=classifier, config=detector_config)
         self.tracker = FrameTracker(table_id, self.layout, tracker_config)
+        self.view_check = TableViewCheck(self.layout, view_check)
         self.banner_detector: Optional[BannerDetector] = None
         if banners:
             self.banner_detector = banner_detector or BannerDetector(self.layout, use_tesseract=use_tesseract)
@@ -79,12 +86,16 @@ class VisionPipeline:
         if self.banner_detector is not None:
             banner_events = self.banner_detector.process(frame, ts, self.table_id)
             events.extend(banner_events)
-            if any(isinstance(e, ShuffleEvidence) and e.kind is ShuffleEvidenceKind.NEW_SHOE_INDICATOR
+            # a shuffle / new shoe is announced: the next burn card belongs to a new shoe (burn cards
+            # are otherwise remembered by position for the whole shoe so they are never counted twice)
+            if any(isinstance(e, ShuffleEvidence) and e.kind in (ShuffleEvidenceKind.NEW_SHOE_INDICATOR,
+                                                                 ShuffleEvidenceKind.ANNOUNCEMENT)
                    for e in banner_events):
                 self.tracker.forget_burn_cards()
         dets = self.detector.detect(frame, self.layout.roi_rects_px(W, H), self.layout.card_height_px(H))
         self.last_detections = dets
-        events.extend(self.tracker.process(dets, ts, frame.shape))
+        view_ok = self.view_check.check(frame, dets)
+        events.extend(self.tracker.process(dets, ts, frame.shape, view_ok=view_ok))
         dt = time.perf_counter() - t0
         self._times.append(dt)
         s = self._stats

@@ -154,7 +154,8 @@ def test_shoe_change_session():
     assert {st.state.banner for st in s.steps if st.state.banner} == {"SHUFFLING", "NEW SHOE"}
     assert {c.shoe for c in s.truth} == {0, 1}
     burns = [c for c in s.truth if c.seat == "burn"]
-    assert [c.shoe for c in burns] == [0, 1] and [c.position for c in burns] == [0, 1]
+    # burn slots are per shoe (the core keys slots by shoe; the tracker restarts burn positions on a new shoe)
+    assert [c.shoe for c in burns] == [0, 1] and [c.position for c in burns] == [0, 0]
     assert len(s.exposed_ranks(1)) < len(s.exposed_ranks())
 
 

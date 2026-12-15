@@ -17,7 +17,7 @@ Blackjack Radar monitors many blackjack tables at once. For each table it tracks
 | Authorised structured feed (JSON over WebSocket or HTTP) | Implemented and tested against a local test server; no real operator feed has been connected |
 | Screen observation (Playwright, read-only) | Implemented; off unless you explicitly authorise it for a page; tested only on a locally served synthetic page |
 
-Out of the box the app runs on **simulated tables**. They are labelled `SIMULATED` everywhere: a banner, a badge on every row, `is_simulated` in the API and `data_mode` in `/api/health`.
+Out of the box the app runs on **simulated tables**. They are labelled `SIMULATED` everywhere: a banner, a badge on every row, `is_simulated` in the API and `data_mode` in `/api/health`. Replayed recordings are labelled `REPLAY` (`is_replay`, and `data_mode` becomes `mixed`), and they never raise alerts.
 
 ## Quick start
 
@@ -122,7 +122,7 @@ The advantage is a function of true count and rules: payout, S17/H17, doubling, 
 Grey covers any of:
 - the count is not valid;
 - the rules or shuffle method are not confirmed;
-- the data is stale or the table is disconnected;
+- the data is stale or the table is disconnected. Staleness is judged both by how long ago data arrived and by how far the source's own timestamps lag behind, so a backlog of old events is also grey. The dashboard greys rows itself too when its connection to the server drops;
 - the uncertainty is invalid.
 
 Bet sizing is hypothetical, and is blocked when any of these holds:
@@ -162,6 +162,7 @@ Every setting can be set by environment variable (prefix `BJR_`, see `backend/bj
 | `BJR_SIM_TABLES` / `BJR_SIM_SPEED` | `12` / `1.0` | simulated tables and speed |
 | `BJR_WORKER_LIMIT` | `64` | tables monitored concurrently (the rest queue) |
 | `BJR_STALE_AFTER_S` | `30` | data older than this is stale, so grey and no alerts |
+| `BJR_CORS_ORIGINS` | the Vite dev/preview origins | comma-separated extra browser origins allowed to call the API (besides the server's own) |
 | `BJR_COUNTING_SYSTEM` | `hilo` | `hilo`, `ko`, `hiopt1`, `hiopt2`, `omega2`, `zen`, `halves` |
 | `BJR_TC_ROUNDING` / `BJR_DECK_ESTIMATION` | `exact` / `exact` | true-count rounding and deck estimation |
 | `BJR_TELEGRAM_BOT_TOKEN`, `BJR_TELEGRAM_CHAT_ID` | unset | optional Telegram alerts. The token is never returned by the API and is redacted from logs |
@@ -242,7 +243,7 @@ Measured on a 4-core cloud VM; numbers vary with hardware.
 - **Risk of ruin** uses the diffusion approximation.
 - **Paper betting** settles each hypothetical bet with a simulated hand dealt from the remaining shoe composition. It is not the observed round and is labelled as such.
 - **Restarts:** after a restart, counts are never resumed. Tables come back incomplete until the next confirmed shoe.
-- **No authentication:** the API has none. Run it on localhost or behind your own access control (docker-compose binds to 127.0.0.1).
+- **No authentication:** the API has none. Run it on localhost or behind your own access control (docker-compose binds to 127.0.0.1). As a guard against other web pages driving it from your browser, every state-changing request must come from the dashboard's own origin (or one listed in `BJR_CORS_ORIGINS`) and carry `Content-Type: application/json`, and WebSocket connections from foreign origins are refused. Scripts should send `-H 'Content-Type: application/json' -d '{}'` on body-less POSTs.
 - **Desktop notifications** need `notify-send` on the server. Browser notifications work regardless.
 
 ## Repository layout

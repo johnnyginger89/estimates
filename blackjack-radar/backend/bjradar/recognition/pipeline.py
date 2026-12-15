@@ -5,13 +5,20 @@
 1. :class:`~bjradar.recognition.ocr.BannerDetector` on the banner / cut-card
    regions (shuffle evidence is emitted before any card of the same frame),
 2. :class:`~bjradar.recognition.detector.CardDetector` on the dealer, seat and
-   burn regions of the :class:`~bjradar.recognition.layout.TableLayout`,
+   burn regions of the :class:`~bjradar.recognition.layout.TableLayout`, after
+   :class:`~bjradar.recognition.view.CameraRegistration` located the table in
+   the frame: a pan / zoom of the camera is registered, the regions are
+   searched where they now are and the detections are mapped back into the
+   layout's (canonical) coordinates, so every card keeps its identity; a frame
+   that cannot be registered (camera cut, close-up, overlay) does not show the
+   table,
 3. :class:`~bjradar.recognition.view.TableViewCheck` on frames without table cards:
    an empty table and a frame that does not show the table at all (black /
    buffering frame, camera cut, overlay) are different things - only the first
    may end a round; the second is a capture gap,
 4. :class:`~bjradar.recognition.tracker.FrameTracker` to turn detections into
-   de-duplicated :mod:`bjradar.core.events`.
+   de-duplicated :mod:`bjradar.core.events` (regions a moved camera cuts off are
+   passed as ``hidden``).
 
 The returned events can be applied directly to a
 :class:`~bjradar.core.shoe.ShoeTracker` (all carry ``source=VISION``).
@@ -21,18 +28,19 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Optional
 
 import numpy as np
 
 from ..core.events import ShuffleEvidence, ShuffleEvidenceKind
+from ..core.rules import TableRules
 from .classifier import RankClassifier
 from .detector import CardDetector, DetectorConfig
 from .layout import TableLayout, default_layout
 from .ocr import BannerDetector
 from .tracker import FrameTracker, TrackerConfig
-from .view import TableViewCheck, ViewCheckConfig
+from .view import CameraRegistration, RegistrationConfig, TableViewCheck, ViewCheckConfig, ViewRegistration, to_canonical
 
 
 @dataclass
@@ -60,12 +68,20 @@ class VisionPipeline:
                  *, detector: Optional[CardDetector] = None, detector_config: Optional[DetectorConfig] = None,
                  tracker_config: Optional[TrackerConfig] = None, banners: bool = True,
                  use_tesseract: Optional[bool] = None, banner_detector: Optional[BannerDetector] = None,
-                 view_check: Optional[ViewCheckConfig] = None) -> None:
+                 view_check: Optional[ViewCheckConfig] = None, registration: Optional[RegistrationConfig] = None,
+                 rules: Optional[TableRules] = None) -> None:
+        """``rules`` (table rules, if known) enable the tracker's round-end blackjack-structure checks
+        (``TrackerConfig.rules``; an explicit ``tracker_config.rules`` wins)."""
         self.table_id = table_id
         self.layout = layout or default_layout()
         self.detector = detector or CardDetector(classifier=classifier, config=detector_config)
-        self.tracker = FrameTracker(table_id, self.layout, tracker_config)
+        tcfg = tracker_config or TrackerConfig()
+        if rules is not None and tcfg.rules is None:
+            tcfg = replace(tcfg, rules=rules)
+        self.tracker = FrameTracker(table_id, self.layout, tcfg)
         self.view_check = TableViewCheck(self.layout, view_check)
+        self.registration = CameraRegistration(self.layout, registration)
+        self.last_view: ViewRegistration = ViewRegistration()
         self.banner_detector: Optional[BannerDetector] = None
         if banners:
             self.banner_detector = banner_detector or BannerDetector(self.layout, use_tesseract=use_tesseract)
@@ -73,7 +89,8 @@ class VisionPipeline:
         self._conf_sum = 0.0
         self._conf_n = 0
         self._stats = PipelineStats(banner_engine=self.banner_detector.engine if self.banner_detector else "none")
-        self.last_detections: list = []
+        self.last_detections: list = []  # detections of the last frame, in canonical (layout) coordinates
+        self.last_raw_detections: list = []  # ... in frame coordinates
 
     def process_frame(self, frame: np.ndarray, ts: Optional[float] = None) -> list:
         """Process one BGR frame captured at ``ts`` (epoch seconds); return new table events."""
@@ -92,10 +109,26 @@ class VisionPipeline:
                                                                  ShuffleEvidenceKind.ANNOUNCEMENT)
                    for e in banner_events):
                 self.tracker.forget_burn_cards()
-        dets = self.detector.detect(frame, self.layout.roi_rects_px(W, H), self.layout.card_height_px(H))
+        reg = self.registration.register(frame)
+        self.last_view = reg
+        card_h = self.layout.card_height_px(H)
+        if reg.moved:
+            raw = self.detector.detect(frame, self.registration.rois_px(reg, W, H),
+                                       None if card_h is None else card_h * reg.zoom)
+            dets = to_canonical(raw, reg)
+            # the felt check compares fixed regions: a registered view of the table shows the table
+            view_ok = True
+        else:
+            raw = dets = self.detector.detect(frame, self.layout.roi_rects_px(W, H), card_h)
+            view_ok = self.view_check.check(frame, dets) and reg.ok
+            if not self.registration.has_reference and view_ok and any(
+                    (r := self.layout.region_of(d.center[0], d.center[1], W, H)) is not None and r[0] != "burn"
+                    for d in dets):
+                # the first frame with cards on the table: the camera shows the table as laid out
+                self.registration.learn_initial(frame)
+        self.last_raw_detections = raw
         self.last_detections = dets
-        view_ok = self.view_check.check(frame, dets)
-        events.extend(self.tracker.process(dets, ts, frame.shape, view_ok=view_ok))
+        events.extend(self.tracker.process(dets, ts, frame.shape, view_ok=view_ok, hidden=reg.hidden))
         dt = time.perf_counter() - t0
         self._times.append(dt)
         s = self._stats

@@ -53,9 +53,9 @@ import uuid
 import statistics
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Optional, Sequence, Union
+from typing import Collection, Optional, Sequence, Union
 
-from ..core.cards import RANK_TO_INDEX
+from ..core.cards import RANK_TO_INDEX, hand_total  # noqa: F401
 from ..core.events import (
     CardMissed,
     CardObserved,
@@ -67,6 +67,7 @@ from ..core.events import (
     RoundEnded,
     RoundStarted,
 )
+from ..core.rules import SurrenderRule, TableRules
 from .detector import Detection
 from .layout import Assignment, SeatId, TableLayout, default_layout
 
@@ -136,23 +137,63 @@ class TrackerConfig:
     reappear_blank_frames: int = 2
     #: the reported cards of the last ended round are remembered ("ghosts") until the next round
     #: starts - however long the table looks empty (a felt-coloured close-up looks exactly like an
-    #: empty table). Cards that appear within ``ghost_burst_frames`` frames of each other on the ended
-    #: round's spots with the same values mean the table was hidden, not cleared (dealing places cards
-    #: one at a time): they keep their identity (never reported again), the round is resumed and the
-    #: count is invalidated. Within ``ghost_window_frames`` frames (showing the table) of the round end
-    #: ``ghost_min_cards`` such cards suffice; later at least ``ghost_late_min_cards`` and
-    #: ``ghost_late_frac`` of the ended round's cards must come back together (a new round dealt onto
-    #: the same spots then needs several cards of the same values at once to be taken for a ghost)
-    ghost_window_frames: int = 8
-    ghost_min_cards: int = 2
+    #: empty table). A new card on a ghost's spot (match radius) that does not confidently read
+    #: another value is held back ("pending": not reported, does not start a round). Pending cards
+    #: are the ended round's cards seen again (they keep their identity, the round is resumed and
+    #: the count is invalidated) when ``ghost_confirm_cards`` of them read the ghosts' values and
+    #: one of them breaks the dealing order (a second card of a hand before the dealer's card / its
+    #: own first card, two cards of a hand appearing together, ``burst_min_cards`` appearing together).
+    #: A hand's second card that arrives in dealing order (after the dealer's card, frames after its
+    #: hand's first card) means a new round dealt onto the same spots with the same values: they are
+    #: released, as they are when a genuine new card (not on a ghost spot, or another value) starts a
+    #: new round. A table that clears again with only pending cards was hidden: invalidated, nothing
+    #: reported.
+    ghost_confirm_cards: int = 2
+    #: frames within which new cards count as "appearing together" (camera-move fallback)
     ghost_burst_frames: int = 2
-    ghost_late_min_cards: int = 3
-    ghost_late_frac: float = 0.6
     #: reported cards of the current round that are not detected while new cards with the same values
     #: appear together (within ``ghost_burst_frames``) displaced by one common offset, in at least
-    #: ``shift_min_cards`` cards and two different seats / the dealer area, mean the camera moved: the
-    #: cards keep their identity (never reported again) and the count is invalidated
+    #: ``shift_min_cards`` cards and two different seats / the dealer area, while no reported card of
+    #: the round is still detected at its place, mean the camera moved (fallback for an unregistered
+    #: move): the cards keep their identity (never reported again) and the count is invalidated
     shift_min_cards: int = 2
+    # ---- identity of displaced cards (a card pushed / a hand slid / a misregistered view) ----
+    #: a new card within ``link_max_frac`` card widths of a reported card of the same seat / dealer
+    #: area that is not detected any more, with a compatible value, is *linked* to it (not reported):
+    #: if the original comes back while the new card is there, they are two cards (the new one is
+    #: reported, late); if the new card reads another value it is a new card; if it reads the same
+    #: value stably while the original stays away, it *is* the original, moved: it takes over its
+    #: identity - silently when ``>= 2`` cards of the seat moved together by one offset (a hand slid /
+    #: a pushed stack), otherwise the count is invalidated (a covered card next to a new card of the
+    #: same value looks the same). A link still unresolved when the round ends is dropped if it is
+    #: within ``duplicate_corner_frac`` of the original (a stray duplicate), otherwise reported missed.
+    link_max_frac: float = 1.5
+    # ---- view events ----
+    #: ``burst_min_cards`` or more new cards first detected in one frame that follows a frame showing
+    #: the table (cards are dealt one at a time) are a view event, not dealing: cards matching (one
+    #: common offset up to ``link_max_frac`` card widths, same values, two or more seats / the dealer
+    #: area) reported cards that are not detected / the ghosts keep their identity and the count is
+    #: invalidated; unmatched ones are counted, but if any hand received
+    #: more than ``burst_max_per_hand`` of them at once during a round the count is invalidated too
+    #: (on an empty table - a new round - nothing can have been missed). 0 disables.
+    burst_min_cards: int = 3
+    burst_max_per_hand: int = 2
+    # ---- round-end consistency checks (need ``rules``; skipped while rules are unknown) ----
+    #: table rules for the blackjack-structure checks at the round end: a player hand with one card
+    #: while the dealer has two or more, or a dealer that stopped below 17 while a live player hand
+    #: remained, lost a card (reported missed); a card after a hand's hard total passed 21, or a
+    #: dealer card after the dealer stood, cannot exist (the count is invalidated)
+    rules: Optional[TableRules] = None
+    #: fan-gap check: inside one hand (3+ cards, one hand group) a gap between neighbouring index
+    #: corners of ``fan_gap_ratio`` times the hand's typical fan step (up to ``fan_gap_max_ratio``)
+    #: means a card in between was never seen: reported missed. 0 disables.
+    fan_gap_ratio: float = 1.7
+    fan_gap_max_ratio: float = 2.6
+    #: a reported card whose (confirmed) position jumps along the fan direction (to the right) by
+    #: ``anchor_move_frac`` to ``corner_match_frac`` card widths (a move the tracker sees as the same
+    #: card), alone (no other card of its hand moving with it; not one of a pair, which may be split),
+    #: may be a card of the same value put on it in a fan tighter than the match radius: invalidate
+    fan_jump_check: bool = True
 
 
 @dataclass
@@ -190,9 +231,16 @@ class _Track:
     held_since: Optional[int] = None
     anchor: Optional[Detection] = None  # last detection whose reading agreed with the track (robust position)
     anchor_candidate: Optional[Detection] = None  # a far consistent detection waiting for confirmation
+    jump: Optional[tuple] = None  # (dx, dy, frame) of the last confirmed large anchor move
     #: reported tracks this (unreported) track was detected together with in one frame, close by: two
     #: simultaneous distinct detections are two cards, never a duplicate of one
     coexisted: set = field(default_factory=set)
+    #: ghost (reported card of the ended round) on whose spot this unreported track appeared: held back
+    pending: Optional["_Track"] = None
+    #: reported card of the round (not detected any more) this unreported track may be, moved: held back
+    link: Optional["_Track"] = None
+    link_frame: int = 0
+    link_rigid: bool = False
 
     @property
     def reported(self) -> bool:
@@ -269,6 +317,8 @@ class FrameTracker:
         self._ghost_frame = 0
         self._ghost_hit = False
         self._resumed = False  # the current round was resumed by returning ghosts (its RoundEnded was sent)
+        self._released: list[_Track] = []  # pending tracks released by a new round (decided when it starts)
+        self._partial = 0  # consecutive frames with part of the table out of view
 
     # ------------------------------------------------------------------ public API
     @property
@@ -290,12 +340,18 @@ class FrameTracker:
         self._burn_pos = 0
 
     def process(self, detections: Sequence[Detection], ts: Optional[float] = None,
-                frame_shape: Optional[tuple[int, ...]] = None, *, view_ok: bool = True) -> list:
+                frame_shape: Optional[tuple[int, ...]] = None, *, view_ok: bool = True,
+                hidden: Collection = ()) -> list:
         """Consume one frame's detections; return the events it produces (in order).
 
         ``view_ok=False`` marks a frame that does not show the table (black / buffering frame,
-        camera cut, overlay; see :class:`~bjradar.recognition.view.TableViewCheck`): its detections
+        camera cut, overlay, unregistrable view; see :mod:`bjradar.recognition.view`): its detections
         are ignored, it never counts towards a round end, and a run of such frames is a capture gap.
+        ``hidden`` lists the regions ``(kind, seat)`` (``("dealer", "dealer")``, ``("seat", 3)``) that
+        the frame does not show completely (a camera moved so they are cut by the frame edge): their
+        detections are ignored and their cards are frozen, the frame cannot end a round, and a run of
+        ``blind_gap_frames`` such frames while cards are on the table is a capture gap (cards could be
+        dealt there unseen).
         """
         ts = time.time() if ts is None else float(ts)
         shape = frame_shape or self.frame_shape
@@ -305,6 +361,7 @@ class FrameTracker:
         self.stats.frames += 1
         cfg = self.config
         events: list = self._check_frame_gap(ts)
+        continuous = not events and self._blind == 0
         if not view_ok:
             # the table is not visible: nothing can be concluded from this frame (tracks are frozen)
             self.stats.no_view_frames += 1
@@ -314,13 +371,21 @@ class FrameTracker:
                 events.extend(self._lost(ts, f"vision: table not visible for {self._blind} frames"))
             return events
         self._blind = 0
-        if self._gap_open:
+        hidden = frozenset((k, s) for k, s in hidden if k != "burn")
+        if hidden:
+            self._partial += 1
+            if self._partial >= cfg.blind_gap_frames and self._has_table_tracks():
+                events.extend(self._lost(ts, f"vision: part of the table not in view for {self._partial} frames"))
+        else:
+            self._partial = 0
+        if self._gap_open and not hidden:
             events.append(self._restored(ts))
         self._frame += 1
+        self._released = []
         prev_clear = self._clear
         invalid_reasons: list[str] = []
 
-        assigns = self.layout.assign(detections, shape)
+        assigns = [a for a in self.layout.assign(detections, shape) if (a.region, a.seat) not in hidden]
         by_key: dict[tuple, list[Assignment]] = {}
         for a in assigns:
             by_key.setdefault((a.region, a.seat), []).append(a)
@@ -349,10 +414,10 @@ class FrameTracker:
                 matched[tid] = Assignment(a.detection, t.region, t.seat, t.group, a.order, a.n_groups)
             free[key] = unmatched
 
-        # tracks without a detection this frame
+        # tracks without a detection this frame (cards in a hidden region are frozen)
         stale: list[_Track] = []
         for t in list(self._tracks):
-            if t.tid in matched:
+            if t.tid in matched or (t.region, t.seat) in hidden:
                 continue
             t.misses += 1
             if t.reported:
@@ -362,7 +427,12 @@ class FrameTracker:
                     self._tracks.remove(t)  # transient false detection
             elif t.misses > cfg.stale_after:
                 self._tracks.remove(t)
-                stale.append(t)  # a card that was seen: reported below, never dropped silently
+                if t.pending is not None:
+                    invalid_reasons.append("vision: a card seen on the spot of the ended round's card left")
+                elif t.link is None:
+                    stale.append(t)  # a card that was seen: reported below, never dropped silently
+                elif not self._stray(t):
+                    stale.append(t)
         if stale:
             events.extend(self._resolve_unreported(stale, ts, "card left the view before it was recognised"))
 
@@ -372,6 +442,7 @@ class FrameTracker:
                 events.extend(self._check_split(key[1], matched, free, by_key[key], ts))
 
         # new tracks for the remaining free detections
+        new_tracks: list[_Track] = []
         for key, alist in free.items():
             for a in alist:
                 t = _Track(self._next_tid, a.region, a.seat, a.detection, self._frame, self._frame, a.group)
@@ -379,18 +450,27 @@ class FrameTracker:
                 self.stats.tracks_created += 1
                 self._tracks.append(t)
                 matched[t.tid] = a
+                new_tracks.append(t)
 
+        # many cards appearing at once: a view event (cards are dealt one at a time)
+        burst_reason = self._check_burst(new_tracks, matched, hidden, continuous)
+        if burst_reason:
+            invalid_reasons.append(burst_reason)
         # cards reappearing on the spots of the round that ended: the table was hidden, not cleared
         reason = self._check_ghosts(matched)
         if reason:
             invalid_reasons.append(reason)
         # the round's reported cards all jumped to new places at once: the camera moved / zoomed
-        shift_reason = self._check_shift(matched)
+        shift_reason = self._check_shift(matched, hidden)
         if shift_reason:
             invalid_reasons.append(shift_reason)
 
         # duplicate tracks of one physical card (e.g. created from an off-by-a-few-pixels detection)
         self._merge_duplicates(matched)
+        # new cards next to a reported card that is not detected any more: that card, moved?
+        link_reason = self._check_links(matched, hidden)
+        if link_reason:
+            invalid_reasons.append(link_reason)
 
         # reported cards that vanished for several frames and came back: hidden (camera / overlay /
         # stall) or a new round dealt onto the same spots - the tracker cannot tell, so it invalidates
@@ -410,21 +490,30 @@ class FrameTracker:
 
         # holds for possible split cards
         self._update_holds(matched)
+        jump_reason = self._check_jumps()
+        if jump_reason:
+            events.extend(self._invalidate(ts, jump_reason))
 
         # emissions, ordered left to right / dealer first
+        def order(t: _Track) -> tuple:
+            return t.region != "burn", t.seat != "dealer", str(t.seat), t.det.bbox[0]
+
         pending: list[tuple[_Track, object]] = []
-        for t in sorted((by_tid[tid] for tid in matched if tid in by_tid),
-                        key=lambda t: (t.region != "burn", t.seat != "dealer", str(t.seat), t.det.bbox[0])):
+        for t in sorted((by_tid[tid] for tid in matched if tid in by_tid), key=order):
             pending.extend(self._decide(t, ts, matched[t.tid]))
         table_events = [ev for t, ev in pending if t.region != "burn"]
         if table_events and self._round_id is None:
             events.append(self._start_round(ts))
+            # held-back cards on the ended round's spots belong to this new round after all
+            for t in sorted((t for t in self._released if t.tid in matched and t in self._tracks), key=order):
+                pending.extend(self._decide(t, ts, matched[t.tid]))
+            self._released = []
         for t, ev in pending:
             events.append(self._finalise(t, ev, ts))
 
-        # round end
+        # round end (a frame that does not show the whole table cannot end it)
         table_dets = any(a.region in ("dealer", "seat") for a in assigns)
-        if table_dets:
+        if table_dets or hidden:
             self._clear = 0
         else:
             self._clear += 1
@@ -493,91 +582,122 @@ class FrameTracker:
             return None
         return "rank", Counter(vals).most_common(1)[0][0]
 
-    def _check_ghosts(self, matched: dict[int, Assignment]) -> Optional[str]:
-        """Re-attach unreported tracks that are the last ended round's cards seen again.
+    def _ghost_value_match(self, t: _Track, g: _Track, a: Optional[Assignment]) -> Optional[bool]:
+        """Does unreported track ``t`` show ghost ``g``'s value? True / False (confidently another) / None."""
+        r = self._reading(t, a)
+        conf = self._confident_value(t, a)
+        if g.emitted_value is not None:
+            if conf is not None and conf != g.emitted_value:
+                return False
+            if r is not None and r[0] == "rank" and r[1] == g.emitted_value:
+                return True
+            return None
+        if g.emitted_down:  # a face-down ghost (hole card never revealed)
+            if conf is not None:
+                return False
+            return True if r is not None and r[0] == "down" else None
+        return None
 
-        The ended round's reported cards are remembered until the next round starts, however long
-        the table looked empty (see ``TrackerConfig.ghost_window_frames``). Enough cards appearing
-        together (within ``ghost_burst_frames`` frames; dealing places cards one at a time) on the
-        ended round's spots with the same values mean the table was hidden, not cleared: the cards
-        keep their identity (no second report), the round is resumed and the caller invalidates the
-        count (it could also have been a new round dealt onto the same spots with the same values -
-        the tracker cannot tell).
+    def _check_ghosts(self, matched: dict[int, Assignment]) -> Optional[str]:
+        """Hold back new cards on the spots of the round that ended; resume it when they are its cards.
+
+        The ended round's reported cards ("ghosts") are remembered until the next round starts,
+        however long the table looked empty. A new card on a ghost's spot that does not confidently
+        read another value is *pending*: not reported and not starting a round. The pending cards are
+        the ended round's cards seen again - the table was hidden, not cleared - when
+        ``ghost_confirm_cards`` of them read their ghosts' values and the dealing order is broken (a
+        hand's second card while no dealer card / no first card of that hand is on the table, or
+        appearing together with its first card; ``burst_min_cards`` appearing together): the round is
+        resumed (no second ``RoundStarted`` /
+        ``RoundEnded``), every ghost becomes a tracked card of it again, the pending cards take over
+        their ghosts' identity (never reported twice) and the caller invalidates the count. A pending
+        card that confidently reads another value is a new card (released at once); a hand's second
+        card arriving in dealing order releases all of them (a new round dealt onto the same spots
+        with the same values), and so does a new round started by any other card (:meth:`_start_round`).
         """
         cfg = self.config
         if not self._ghosts:
             return None
-        if self._round_id is not None and not self._ghost_hit:
+        if self._round_id is not None:
             self._ghosts = []  # a new round is under way: the old round's cards are gone
             return None
-        cands = [t for t in self._tracks if not t.reported and t.region != "burn" and t.tid in matched
-                 and (self._ghost_hit or t.first_frame > self._frame - cfg.ghost_burst_frames)]
-        pairs: list[tuple[_Track, _Track, bool]] = []
-        taken: set[int] = set()
-        for n in sorted(cands, key=lambda t: (t.first_frame, t.det.bbox[0])):
-            gs = [g for g in self._ghosts if (g.region, g.seat) == (n.region, n.seat) and g.tid not in taken]
+        taken = {t.pending.tid for t in self._tracks if t.pending is not None}
+        for t in sorted((t for t in self._tracks if not t.reported and t.region != "burn" and t.tid in matched
+                         and t.pending is None and t.first_frame == self._frame and t.link is None),
+                        key=lambda t: t.det.bbox[0]):
+            gs = [g for g in self._ghosts if (g.region, g.seat) == (t.region, t.seat) and g.tid not in taken]
             if not gs:
                 continue
-            m, _ = self._match(gs, [matched[n.tid]])
+            m, _ = self._match(gs, [matched[t.tid]])
             if not m:
                 continue
             g = next(g for g in gs if g.tid in m)
+            if self._ghost_value_match(t, g, matched[t.tid]) is False:
+                continue
+            t.pending = g
             taken.add(g.tid)
-            r = self._reading(n, matched[n.tid])
-            same = r is not None and ((r[0] == "rank" and g.emitted_value is not None and r[1] == g.emitted_value)
-                                      or (r[0] == "down" and g.emitted_down and g.emitted_value is None))
-            pairs.append((n, g, same))
-        strong = [p for p in pairs if p[2]]
-        reason = None
-        if not self._ghost_hit:
-            if self._frame - self._ghost_frame <= cfg.ghost_window_frames:
-                need = cfg.ghost_min_cards
-            else:
-                need = max(cfg.ghost_late_min_cards, math.ceil(cfg.ghost_late_frac * len(self._ghosts)))
-                need = max(cfg.ghost_min_cards, min(need, len(self._ghosts)))
-            if len(strong) < need:
-                return None
-            self._ghost_hit = True
-            reason = f"vision: {len(strong)} cards reappeared on the spots of the round that ended"
-            if self._round_id is None:
-                self._round_id, self._seats = self._ghost_round, self._ghost_seats
-                self._resumed = True
-            adopt = pairs
-        else:
-            adopt = strong
-        for n, g, _ in adopt:
-            self._ghosts.remove(g)
-            self._tracks.remove(n)
-            matched[g.tid] = matched.pop(n.tid)
-            g.det, g.misses = n.det, 0
-            self._tracks.append(g)
-        return reason
+        pend = [t for t in self._tracks if t.pending is not None]
+        strong = []
+        for t in pend:
+            same = self._ghost_value_match(t, t.pending, matched.get(t.tid))
+            if same is False:
+                t.pending = None  # another card on that spot: a new card
+            elif same:
+                strong.append(t)
+        if not strong:
+            return None
+        # dealing order: one card at a time; a hand's second card after the dealer's first card and
+        # (with other cards in between) after the hand's first card
+        violation = Counter(t.first_frame for t in pend).most_common(1)[0][1] >= max(2, cfg.burst_min_cards)
+        consistent = False
+        dealers = [o for o in self._tracks if o.region == "dealer" and (o.tid in matched or o.last_frame >= self._frame - 1)]
+        for t in strong:
+            g = t.pending
+            if g.region != "seat" or (g.position or 0) < 1:
+                continue
+            mates = [o for o in self._tracks if o is not t and (o.region, o.seat) == (t.region, t.seat)
+                     and (o.tid in matched or o.last_frame >= self._frame - 1)]
+            if not dealers or not mates or max(o.first_frame for o in mates) >= t.first_frame - 1:
+                violation = True
+            elif min(o.first_frame for o in dealers) < t.first_frame:
+                consistent = True
+        if not violation and consistent:
+            # a second card dealt in order: a new round dealt onto the old spots with the same values
+            for t in pend:
+                t.pending = None
+            return None
+        if not (violation and len(strong) >= cfg.ghost_confirm_cards):
+            return None
+        # the ended round's cards are back: resume it
+        self._ghost_hit = True
+        self._round_id, self._seats = self._ghost_round, self._ghost_seats
+        self._resumed = True
+        pend = [t for t in self._tracks if t.pending is not None]
+        for t in pend:
+            g = t.pending
+            self._tracks.remove(t)
+            if t.tid in matched:
+                matched[g.tid] = matched.pop(t.tid)
+            g.det, g.misses = t.det, 0
+            if matched.get(g.tid) is not None:
+                g.det = matched[g.tid].detection
+        live = {t.tid for t in self._tracks}
+        self._tracks.extend(g for g in self._ghosts if g.tid not in live)
+        self._ghosts = []
+        return f"vision: {len(pend)} cards reappeared on the spots of the round that ended"
 
-    def _check_shift(self, matched: dict[int, Assignment]) -> Optional[str]:
-        """Re-attach new tracks that are the current round's reported cards seen at shifted places.
+    def _fit_offset(self, news: list[_Track], olds: list[_Track], matched: dict[int, Assignment],
+                    min_pairs: int, weak: bool = True) -> tuple[list[tuple[_Track, _Track]], tuple[float, float]]:
+        """Best common offset pairing new tracks with old (reported) ones of the same region and value.
 
-        A camera move (pan / zoom) of more than the match radius makes every card of the round look
-        like a new card. Cards are dealt one at a time and stay where they are put, so several new
-        cards appearing together, each with the same value as a reported card of the round that is
-        not detected any more, all displaced by one common offset (in two or more seats / the dealer
-        area: a whole hand slid within one seat is not a camera move) are the same cards: they keep
-        their identity and the count is invalidated (cards could have come and gone meanwhile).
+        Every pair with a confidently equal value proposes an offset; the offset that pairs the most
+        new tracks (index corner within the match radius of old + offset, value not confidently
+        different) wins. Returns the pairs (empty if fewer than ``min_pairs`` same-value pairs agree).
         """
         cfg = self.config
-        if self._round_id is None:
-            return None
-        absent = [o for o in self._tracks if o.reported and o.region != "burn" and o.tid not in matched
-                  and o.round_id == self._round_id]
-        if len(absent) < cfg.shift_min_cards:
-            return None
-        cands = [t for t in self._tracks if not t.reported and t.region != "burn" and t.tid in matched
-                 and t.first_frame > self._frame - cfg.ghost_burst_frames]
-        if len(cands) < cfg.shift_min_cards:
-            return None
-        readings = {n.tid: self._reading(n, matched[n.tid]) for n in cands}
+        readings = {n.tid: self._reading(n, matched.get(n.tid)) for n in news}
 
         def same(n: _Track, o: _Track) -> Optional[bool]:
-            """True: same value, None: unknown (not confidently different), False: different."""
             r = readings[n.tid]
             if r is None:
                 return None
@@ -588,16 +708,16 @@ class FrameTracker:
         def ref(o: _Track) -> Detection:
             return o.anchor if o.anchor is not None else o.det
 
-        def pairs_for(dx: float, dy: float, weak: bool) -> list[tuple[_Track, _Track]]:
+        def pairs_for(dx: float, dy: float, allow_weak: bool) -> list[tuple[_Track, _Track]]:
             out, used = [], set()
-            for n in sorted(cands, key=lambda t: t.det.bbox[0]):
-                d = matched[n.tid].detection
+            for n in sorted(news, key=lambda t: t.det.bbox[0]):
+                d = matched[n.tid].detection if n.tid in matched else n.det
                 best = None
-                for o in absent:
+                for o in olds:
                     if o.tid in used or o.region != n.region or ref(o).orientation != d.orientation:
                         continue
                     sv = same(n, o)
-                    if sv is False or (sv is None and not weak):
+                    if sv is False or (sv is None and not allow_weak):
                         continue
                     r = ref(o)
                     err = math.hypot(d.corner[0] - r.corner[0] - dx, d.corner[1] - r.corner[1] - dy)
@@ -610,48 +730,269 @@ class FrameTracker:
 
         best_pairs: list[tuple[_Track, _Track]] = []
         best_shift = (0.0, 0.0)
-        for n in cands:
-            d = matched[n.tid].detection
-            for o in absent:
+        for n in news:
+            d = matched[n.tid].detection if n.tid in matched else n.det
+            for o in olds:
                 if o.region != n.region or not same(n, o):
                     continue
                 r = ref(o)
                 dx, dy = d.corner[0] - r.corner[0], d.corner[1] - r.corner[1]
-                if math.hypot(dx, dy) <= cfg.corner_match_frac * max(1.0, min(d.card_size)):
-                    continue  # not displaced (it would have matched): not a camera move
-                p = pairs_for(dx, dy, weak=False)
+                p = pairs_for(dx, dy, allow_weak=False)
                 if len(p) > len(best_pairs):
                     best_pairs, best_shift = p, (dx, dy)
-        if len(best_pairs) < cfg.shift_min_cards or len({(o.region, o.seat) for _, o in best_pairs}) < 2:
-            return None
-        adopt = pairs_for(*best_shift, weak=True)  # cards not read yet that sit on the shifted spots too
-        for n, o in adopt:
-            a = matched.pop(n.tid)
+        if len(best_pairs) < min_pairs:
+            return [], best_shift
+        return (pairs_for(*best_shift, allow_weak=True) if weak else best_pairs), best_shift
+
+    def _adopt(self, n: _Track, o: _Track, matched: dict[int, Assignment]) -> None:
+        """Reported track ``o`` takes over unreported track ``n`` (the same physical card)."""
+        a = matched.pop(n.tid, None)
+        if n in self._tracks:
             self._tracks.remove(n)
+        if o not in self._tracks:
+            self._tracks.append(o)
+        d = a.detection if a is not None else n.det
+        if a is not None:
             matched[o.tid] = Assignment(a.detection, o.region, o.seat, o.group, a.order, a.n_groups)
-            o.det, o.anchor, o.anchor_candidate, o.misses = a.detection, a.detection, None, 0
-        return (f"vision: {len(adopt)} cards jumped by ({best_shift[0]:.0f}, {best_shift[1]:.0f}) px at once "
-                f"(camera moved)")
+        o.det, o.anchor, o.anchor_candidate, o.misses = d, d, None, 0
+        o.coexisted |= n.coexisted
+        for t in self._tracks:  # links to the adopted track are void
+            if t.link is n:
+                t.link = None
+
+    def _check_burst(self, new_tracks: list[_Track], matched: dict[int, Assignment], hidden: frozenset,
+                     continuous: bool) -> Optional[str]:
+        """``burst_min_cards`` or more cards first detected in one frame: a view event (see TrackerConfig)."""
+        cfg = self.config
+        news = [t for t in new_tracks if t.region != "burn" and t in self._tracks]
+        if cfg.burst_min_cards <= 0 or len(news) < cfg.burst_min_cards or not continuous or self._frame <= 1:
+            return None
+        olds = [o for o in self._tracks if o.reported and o.region != "burn" and o.tid not in matched
+                and (o.region, o.seat) not in hidden and o.round_id == self._round_id and self._round_id is not None]
+        ghosts = list(self._ghosts) if self._round_id is None else []
+        pairs, shift = self._fit_offset(news, olds + ghosts, matched, cfg.ghost_confirm_cards)
+        cw = max(1.0, min(news[0].det.card_size))
+        if pairs and (math.hypot(*shift) > cfg.link_max_frac * cw or len({(o.region, o.seat) for _, o in pairs}) < 2):
+            pairs = []  # a far offset is registered by the pipeline; one hand alone is a link
+        if pairs:
+            gpairs = [(n, o) for n, o in pairs if o in ghosts]
+            if gpairs and self._round_id is None:
+                self._ghost_hit = True
+                self._round_id, self._seats = self._ghost_round, self._ghost_seats
+                self._resumed = True
+                live = {t.tid for t in self._tracks}
+                self._tracks.extend(g for g in self._ghosts if g.tid not in live)
+                self._ghosts = []
+            for n, o in pairs:
+                self._adopt(n, o, matched)
+            return (f"vision: {len(news)} cards appeared at once, {len(pairs)} of them known cards moved by "
+                    f"({shift[0]:.0f}, {shift[1]:.0f}) px (view event)")
+        per_hand = Counter((t.region, t.seat, t.group) for t in news)
+        if self._round_id is not None and max(per_hand.values()) > cfg.burst_max_per_hand:
+            return f"vision: {len(news)} unknown cards appeared at once (view event)"
+        return None
+
+    def _check_shift(self, matched: dict[int, Assignment], hidden: frozenset = frozenset()) -> Optional[str]:
+        """Re-attach new tracks that are the current round's reported cards seen at shifted places.
+
+        Fallback for a camera move (pan / zoom) the pipeline did not register: every card of the
+        round looks like a new card. Cards are dealt one at a time and stay where they are put, so
+        several new cards appearing together, each with the same value as a reported card of the round
+        that is not detected any more, all displaced by one common offset (in two or more seats / the
+        dealer area: a whole hand slid within one seat is a link, see :meth:`_check_links`), while no
+        reported card of the round is still detected at its place (a camera move moves every card),
+        are the same cards: they keep their identity and the count is invalidated (cards could have
+        come and gone meanwhile).
+        """
+        cfg = self.config
+        if self._round_id is None:
+            return None
+        if any(o.reported and o.region != "burn" and o.tid in matched and o.round_id == self._round_id
+               for o in self._tracks):
+            return None
+        absent = [o for o in self._tracks if o.reported and o.region != "burn" and o.tid not in matched
+                  and o.round_id == self._round_id and (o.region, o.seat) not in hidden]
+        if len(absent) < cfg.shift_min_cards:
+            return None
+        cands = [t for t in self._tracks if not t.reported and t.region != "burn" and t.tid in matched
+                 and t.first_frame > self._frame - cfg.ghost_burst_frames and t.pending is None]
+        if len(cands) < cfg.shift_min_cards:
+            return None
+        pairs, shift = self._fit_offset(cands, absent, matched, cfg.shift_min_cards)
+        if not pairs or math.hypot(*shift) <= cfg.corner_match_frac * max(1.0, min(pairs[0][0].det.card_size)):
+            return None
+        if len({(o.region, o.seat) for _, o in pairs}) < 2:
+            return None
+        for n, o in pairs:
+            self._adopt(n, o, matched)
+        return f"vision: {len(pairs)} cards jumped by ({shift[0]:.0f}, {shift[1]:.0f}) px at once (camera moved)"
+
+    def _check_jumps(self) -> Optional[str]:
+        """A reported card that jumped along the fan direction on its own (see ``fan_jump_check``)."""
+        cfg = self.config
+        if not cfg.fan_jump_check or self._round_id is None:
+            return None
+        jumped = [t for t in self._tracks if t.reported and t.region != "burn" and t.jump is not None
+                  and t.jump[2] >= self._frame - 1 and t.round_id == self._round_id]
+        for t in jumped:
+            if t.jump[2] != self._frame:
+                continue
+            dx, dy = t.jump[0], t.jump[1]
+            cw = max(1.0, min(t.det.card_size))
+            if not cfg.anchor_move_frac * cw <= dx <= cfg.corner_match_frac * cw or abs(dy) >= dx:
+                continue  # a larger move is a new track (a link), never a silent take-over
+            hand = [o for o in self._tracks if o.reported and (o.region, o.seat, o.hand) == (t.region, t.seat, t.hand)]
+            if len(hand) == 2 and hand[0].emitted_value == hand[1].emitted_value:
+                continue  # a pair: may be split
+            if any(o is not t and (o.region, o.seat) == (t.region, t.seat)
+                   and math.hypot(o.jump[0] - dx, o.jump[1] - dy) <= cfg.corner_match_frac * cw for o in jumped):
+                continue  # the hand moved as a whole
+            return f"vision: a card jumped by {dx:.0f} px along the fan (a card of the same value may cover it)"
+        return None
+
+    def _stray(self, t: _Track) -> bool:
+        """A linked track whose index corner lies within ``duplicate_corner_frac`` of its original's."""
+        o = t.link
+        if o is None:
+            return False
+        ref = o.anchor if o.anchor is not None else o.det
+        d = t.anchor if t.anchor is not None else t.det
+        cw = max(1.0, min(ref.card_size))
+        return math.hypot(d.corner[0] - ref.corner[0], d.corner[1] - ref.corner[1]) <= self.config.duplicate_corner_frac * cw
+
+    def _check_links(self, matched: dict[int, Assignment], hidden: frozenset) -> Optional[str]:
+        """Identity of cards that moved within their seat / the dealer area (see ``link_max_frac``)."""
+        cfg = self.config
+        if self._round_id is None:
+            return None
+        absent = [o for o in self._tracks if o.reported and o.region != "burn" and o.tid not in matched
+                  and o.round_id == self._round_id and (o.region, o.seat) not in hidden]
+        linked = {t.link.tid for t in self._tracks if t.link is not None}
+
+        def ref(o: _Track) -> Detection:
+            return o.anchor if o.anchor is not None else o.det
+
+        created: list[_Track] = []
+        for n in sorted((t for t in self._tracks if not t.reported and t.region != "burn" and t.tid in matched
+                         and t.first_frame == self._frame and t.link is None and t.pending is None),
+                        key=lambda t: t.det.bbox[0]):
+            d = matched[n.tid].detection
+            r = self._reading(n, matched[n.tid])
+            best = None
+            for o in absent:
+                if o.tid in linked or (o.region, o.seat) != (n.region, n.seat) or ref(o).orientation != d.orientation:
+                    continue
+                if r is not None:
+                    if r[0] == "rank" and o.emitted_value != r[1]:
+                        continue
+                    if r[0] == "down" and not (o.emitted_down and o.emitted_value is None):
+                        continue
+                cw = max(1.0, min(d.card_size))
+                dist = math.hypot(d.corner[0] - ref(o).corner[0], d.corner[1] - ref(o).corner[1])
+                if dist <= cfg.link_max_frac * cw and (best is None or dist < best[0]):
+                    best = (dist, o)
+            if best is not None:
+                n.link, n.link_frame = best[1], self._frame
+                linked.add(best[1].tid)
+                created.append(n)
+        # several cards of one seat moving together by one offset: a hand slid / a stack pushed
+        groups: dict[tuple, list[_Track]] = {}
+        for n in self._tracks:
+            if n.link is not None and n.link_frame >= self._frame - 1:
+                groups.setdefault((n.region, n.seat), []).append(n)
+        for grp in groups.values():
+            if len(grp) < 2:
+                continue
+            offs = [(n.det.corner[0] - ref(n.link).corner[0], n.det.corner[1] - ref(n.link).corner[1]) for n in grp]
+            cw = max(1.0, min(grp[0].det.card_size))
+            for i, n in enumerate(grp):
+                if sum(1 for o in offs if math.hypot(o[0] - offs[i][0], o[1] - offs[i][1])
+                       <= cfg.corner_match_frac * cw) >= 2:
+                    n.link_rigid = True
+        reason = None
+        for n in [t for t in self._tracks if t.link is not None]:
+            o = n.link
+            if o not in self._tracks:
+                n.link = None
+                continue
+            if o.tid in matched and n.tid in matched:
+                n.link = None  # both seen at once: two cards (the new one is reported, late)
+                n.coexisted.add(o.tid)
+                continue
+            conf = self._confident_value(n, matched.get(n.tid))
+            if conf is not None and conf != o.emitted_value:
+                n.link = None  # another value: a new card
+                continue
+            if o.tid in matched or o.last_frame >= n.link_frame or n.held_since is not None:
+                continue
+            ready = (o.emitted_value is not None and n.val_streak_value == o.emitted_value
+                     and n.val_streak >= cfg.stable_frames - 1 and conf == o.emitted_value) or \
+                    (o.emitted_value is None and o.emitted_down and n.down_streak >= cfg.stable_frames - 1)
+            if not ready or n.tid not in matched:
+                continue
+            self._adopt(n, o, matched)
+            n.link = None
+            if not n.link_rigid:
+                reason = reason or "vision: a card moved (it was not seen while it moved: it could be another card)"
+        return reason
 
     def _match(self, tracks: list[_Track], alist: list[Assignment]) -> tuple[dict[int, Assignment], list[Assignment]]:
-        """Greedy matching by corner distance / IoU against each track's latest and anchor detections."""
+        """Greedy matching by corner distance / IoU against each track's latest and anchor detections.
+
+        A detection confidently reading another value than a reported track is not matched to it when
+        a detection of the track's own value lies close by (within ``link_max_frac``): the card moved
+        and the detection on its old spot is another card; nor when it lies more than
+        ``anchor_move_frac`` card widths to the right of it (along the fan): the next card of a fan
+        tighter than the match radius.
+        """
         cfg = self.config
 
         def other_value(t: _Track, d: Detection) -> bool:
             return (t.emitted_value is not None and d.face_up and d.rank is not None
                     and d.confidence >= cfg.min_card_confidence and RANK_TO_INDEX[d.rank] != t.emitted_value)
 
+        def conf_value(d: Detection) -> Optional[int]:
+            if d.face_up and d.rank is not None and d.confidence >= cfg.min_card_confidence:
+                return RANK_TO_INDEX[d.rank]
+            return None
+
+        def near(d: Detection, ref: Detection, frac: float) -> bool:
+            return d.orientation == ref.orientation and math.hypot(
+                d.corner[0] - ref.corner[0], d.corner[1] - ref.corner[1]) <= frac * max(1.0, min(d.card_size))
+
+        def moved_elsewhere(t: _Track) -> bool:
+            """Another detection close by confidently reads the reported card's value (and is no other
+            reported card of that value): the card moved there - a detection of another value on its old
+            spot is another card (e.g. the neighbour of a hand slid along), not a misreading of it."""
+            if t.emitted_value is None:
+                return False
+            ref = t.anchor if t.anchor is not None else t.det
+            for a in alist:
+                d = a.detection
+                if conf_value(d) != t.emitted_value or not near(d, ref, cfg.link_max_frac) or near(d, ref, cfg.corner_match_frac):
+                    continue
+                if not any(o is not t and o.emitted_value == t.emitted_value and near(d, o.anchor or o.det, cfg.corner_match_frac)
+                           for o in tracks):
+                    return True
+            return False
+
         pairs = []
         for t in tracks:
-            refs =[t.det] if t.anchor is None or t.anchor is t.det else [t.det, t.anchor]
+            refs = [t.det] if t.anchor is None or t.anchor is t.det else [t.det, t.anchor]
+            moved = moved_elsewhere(t)
             for i, a in enumerate(alist):
                 d = a.detection
+                if moved and other_value(t, d):
+                    continue
                 best = None
                 for ref in refs:
                     if d.orientation != ref.orientation:
                         continue
                     cw = max(1.0, min(d.card_size))
-                    dist = ((d.corner[0] - ref.corner[0]) ** 2 + (d.corner[1] - ref.corner[1]) ** 2) ** 0.5
+                    dx_, dy_ = d.corner[0] - ref.corner[0], d.corner[1] - ref.corner[1]
+                    if other_value(t, d) and dx_ >= cfg.anchor_move_frac * cw and abs(dy_) < dx_:
+                        continue  # another value displaced along the fan: the next card of a tight fan
+                    dist = (dx_ ** 2 + dy_ ** 2) ** 0.5
                     # a confident reading of another value only matches by its index corner: in a tight
                     # fan the next card overlaps a reported card enough for the IoU test (and would take
                     # over its track whenever the reported card itself is not detected)
@@ -793,7 +1134,11 @@ class FrameTracker:
             return ref is not None and ref.orientation == d.orientation and \
                 math.hypot(d.corner[0] - ref.corner[0], d.corner[1] - ref.corner[1]) <= lim
 
-        if near(t.anchor) or near(t.anchor_candidate):
+        if near(t.anchor):
+            t.anchor = d
+            t.anchor_candidate = None
+        elif near(t.anchor_candidate):
+            t.jump = (d.corner[0] - t.anchor.corner[0], d.corner[1] - t.anchor.corner[1], self._frame)
             t.anchor = d
             t.anchor_candidate = None
         else:
@@ -830,7 +1175,7 @@ class FrameTracker:
     def _decide(self, t: _Track, ts: float, a: Assignment) -> list[tuple[_Track, object]]:
         cfg = self.config
         out: list[tuple[_Track, object]] = []
-        if t.held_since is not None:
+        if t.held_since is not None or t.pending is not None or t.link is not None:
             return out
         # face down
         if t.down_streak >= cfg.stable_frames and not t.emitted_down and t.emitted_value is None and not t.missed_emitted:
@@ -1056,12 +1401,17 @@ class FrameTracker:
         self._round_id = f"{self.prefix}{self._round_n}"
         self._seats = {}
         self._ghosts, self._ghost_hit, self._resumed = [], False, False  # the previous round's cards are gone
+        for t in self._tracks:  # cards held back on the ended round's spots are this round's new cards
+            if t.pending is not None:
+                t.pending = None
+                self._released.append(t)
         self.stats.rounds_started += 1
         return RoundStarted(table_id=self.table_id, ts=ts, source=EventSource.VISION, round_id=self._round_id)
 
     def _resolve_unreported(self, tracks: list[_Track], ts: float, reason: str) -> list:
         """Report cards that are leaving the tracker unresolved: face up -> missed, face down -> down."""
         cfg = self.config
+        tracks = [t for t in tracks if t.pending is None]
         unresolved = [t for t in tracks if t.emitted_value is None and not t.missed_emitted
                       and t.hits >= cfg.miss_unresolved_min_hits and any(o.kind != "down" for o in t.obs)
                       and (not t.emitted_down or self._revealed(t))]
@@ -1079,17 +1429,35 @@ class FrameTracker:
         return events
 
     def _end_round(self, ts: float) -> list:
+        events: list = []
         table_tracks = [t for t in self._tracks if t.region != "burn"]
-        events = self._resolve_unreported(table_tracks, ts, "card left the table before it was recognised")
+        pend = [t for t in table_tracks if t.pending is not None]
+        if pend and self._round_id is None:
+            # the ended round's cards were seen again and went away: the table was hidden, not cleared
+            events.extend(self._invalidate(ts, f"vision: {len(pend)} cards reappeared on the spots of the "
+                                               "round that ended"))
+        # unresolved links: a stray duplicate of the original is dropped, anything else was a card
+        links = [t for t in table_tracks if t.link is not None and not t.reported]
+        for t in links:
+            if self._stray(t):
+                table_tracks.remove(t)
+            else:
+                t.link = None
+                if self._round_id is not None and t.hits >= self.config.miss_unresolved_min_hits:
+                    t.missed_emitted = True
+                    events.append(self._finalise(t, ("missed", "card next to a moved card not resolved", 0.0), ts))
+        events.extend(self._resolve_unreported(table_tracks, ts, "card left the table before it was recognised"))
         ended = self._round_id
         if ended is not None:
+            events.extend(self._check_structure(ts, [t for t in table_tracks if t.round_id == ended and t.reported]))
             if not self._resumed:  # a resumed round's RoundEnded was sent when it first (seemed to) end
                 events.append(RoundEnded(table_id=self.table_id, ts=ts, source=EventSource.VISION, round_id=ended))
                 self.stats.rounds_ended += 1
             # remember the ended round's cards until the next round starts: if they come back, the
             # table was hidden (camera cut, close-up), not cleared - however long that took
-            left = [g for g in self._ghosts if g.round_id == ended] if self._resumed else []
-            self._ghosts = [t for t in table_tracks if t.reported and t.round_id == ended] + left
+            self._ghosts = [t for t in table_tracks if t.reported and t.round_id == ended]
+            for g in self._ghosts:
+                g.pending = g.link = None
             self._ghost_round, self._ghost_seats = ended, self._seats
             self._ghost_frame, self._ghost_hit = self._frame, False
         # (an idle table "ending" again keeps the ghosts: an empty-looking table may still be hidden)
@@ -1098,4 +1466,81 @@ class FrameTracker:
         self._seats = {}
         self._tracks = [t for t in self._tracks if t.region == "burn"]
         self._clear = 0
+        return events
+
+    # ------------------------------------------------------------------ round-end consistency
+    def _check_structure(self, ts: float, cards: list[_Track]) -> list:
+        """Blackjack-structure and fan-gap checks of the ended round (see ``TrackerConfig.rules`` /
+        ``fan_gap_ratio``): a lost card is reported missed, an impossible card invalidates the count."""
+        cfg = self.config
+        events: list = []
+        hands: dict[tuple, list[_Track]] = {}
+        for t in cards:
+            hands.setdefault((t.region, t.seat, t.hand or 0), []).append(t)
+
+        def next_pos(key: tuple) -> int:
+            st = self._seats.get(key[1])
+            used = [t.position or 0 for t in hands.get(key, [])]
+            return max(max(used, default=-1) + 1, st.next_pos.get(key[2], 0) if st is not None else 0)
+
+        def missed(key: tuple, why: str) -> None:
+            pos = next_pos(key)
+            st = self._seats.setdefault(key[1], _SeatState())
+            st.next_pos[key[2]] = pos + 1
+            self.stats.cards_missed += 1
+            events.append(CardMissed(table_id=self.table_id, ts=ts, source=EventSource.VISION, round_id=self._round_id,
+                                     seat=key[1], hand=key[2], position=pos, reason=why))
+
+        # fan gaps: a hand whose neighbouring index corners are about two fan steps apart lost a card
+        for key, hs in hands.items():
+            port = [t for t in hs if t.det.orientation != "landscape"]
+            if len(port) < 3 or len({t.group for t in port}) != 1:
+                continue
+            xs = sorted((t.anchor or t.det).corner[0] for t in port)
+            gaps = [b - a for a, b in zip(xs, xs[1:])]
+            cw = max(1.0, min(port[0].det.card_size))
+            if cfg.fan_gap_ratio > 0:
+                step = statistics.median(gaps) if len(gaps) >= 3 else min(gaps)
+                fan = getattr(self.layout, "fan_offset_rel", None)
+                if fan:
+                    step = float(fan) * cw
+                if step < 0.1 * cw:
+                    continue
+                if any(cfg.fan_gap_ratio * step <= g <= cfg.fan_gap_max_ratio * step for g in gaps):
+                    missed(key, "a gap in the fanned hand: a card in between was never seen")
+        rules = cfg.rules
+        if rules is None:
+            return events
+        vals = {k: [t.emitted_value for t in hs] for k, hs in hands.items()}
+        dealer_cards = [t for hs in hands.values() for t in hs if t.region == "dealer"]
+        dealer_known = all(t.emitted_value is not None for t in dealer_cards)
+        dealer = [t.emitted_value for t in sorted(dealer_cards, key=lambda t: t.position or 0)]
+        players = {k: v for k, v in vals.items() if k[0] == "seat" and all(x is not None for x in v)}
+
+        def total(vs: list[int]) -> tuple[int, bool]:
+            hard = sum(vs)
+            soft = 1 in vs and hard + 10 <= 21
+            return (hard + 10 if soft else hard), soft
+
+        # impossible cards: a card after the hand passed 21, a dealer card after the dealer stood
+        bad = []
+        for k, v in players.items():
+            if len(v) >= 3 and sum(v) - max(v) > 21:
+                bad.append(f"seat {k[1]} hand {k[2]}")
+        if dealer_known and len(dealer) >= 3:
+            def stands(vs: list[int]) -> bool:
+                t, soft = total(vs)
+                return t >= 18 or (t == 17 and (not soft or not rules.dealer_hits_soft17))
+            if all(stands(dealer[:i] + dealer[i + 1:]) for i in range(len(dealer))):
+                bad.append("dealer")
+        if bad:
+            events.extend(self._invalidate(ts, "vision: impossible cards (" + ", ".join(bad) + ")"))
+        # lost cards: a one-card player hand, a dealer that stopped below 17 with a live hand left
+        if dealer_known and len(dealer) >= 2:
+            for k, v in players.items():
+                if len(v) == 1:
+                    missed(k, "a player hand with a single card: its second card was never seen")
+            live = [v for v in players.values() if len(v) >= 2 and total(v)[0] <= 21 and not (len(v) == 2 and total(v)[0] == 21)]
+            if live and total(dealer)[0] < 17 and rules.surrender == SurrenderRule.NONE:
+                missed(("dealer", "dealer", 0), "the dealer stopped below 17: a dealer card was never seen")
         return events

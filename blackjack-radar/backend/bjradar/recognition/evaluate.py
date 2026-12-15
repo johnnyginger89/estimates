@@ -97,7 +97,7 @@ def evaluate_session(session: SyntheticSession, options: RenderOptions, *, pipel
     The core tracker is created with ``joined_at_shoe_start=True`` (the synthetic session starts
     with a fresh shoe). Rendering time is excluded from ``seconds``.
     """
-    pipe = pipeline or VisionPipeline(table_id, use_tesseract=use_tesseract)
+    pipe = pipeline or VisionPipeline(table_id, use_tesseract=use_tesseract, rules=default_rules(decks))
     core = ShoeTracker(table_id, default_rules(decks), joined_at_shoe_start=True)
     events: list = []
     round_index: dict[str, int] = {}

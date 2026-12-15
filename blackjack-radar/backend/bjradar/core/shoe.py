@@ -360,7 +360,19 @@ class ShoeTracker:
             self.pending_evidence.append((k, e.confidence))
         self._maybe_confirm_shuffle(e.ts, notices, burned=e.cards_burned)
 
+    def _fresh_confirmed_shoe(self) -> bool:
+        """A confirmed shoe in which no round has started yet.
+
+        Shuffle evidence arriving now (e.g. a "NEW SHOE" banner shown after the "SHUFFLING"
+        banner already confirmed the shuffle) describes the shuffle that started this shoe;
+        treating it as pending evidence for yet another shuffle would flag the first round of
+        the fresh shoe as an unconfirmed shuffle.
+        """
+        return self.shoe_record.confirmed_start and self.rounds_in_shoe == 0
+
     def _on_shuffle_evidence(self, e: ShuffleEvidence, notices: list[Notice]) -> None:
+        if self._fresh_confirmed_shoe():
+            return
         if e.kind is ShuffleEvidenceKind.CUT_CARD:
             self.cut_card_seen = True
             self.cut_card_round = self.current_round
@@ -370,7 +382,7 @@ class ShoeTracker:
 
     def _on_phase_changed(self, e: PhaseChanged, notices: list[Notice]) -> None:
         self.phase = e.phase
-        if e.phase is GamePhase.SHUFFLING:
+        if e.phase is GamePhase.SHUFFLING and not self._fresh_confirmed_shoe():
             self.pending_evidence.append((ShuffleEvidenceKind.PHASE_CHANGE.value, self.phase_shuffle_confidence))
             self._maybe_confirm_shuffle(e.ts, notices)
 

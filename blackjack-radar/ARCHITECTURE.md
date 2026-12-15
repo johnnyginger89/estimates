@@ -30,7 +30,8 @@ blackjack-radar/
 2. Never bypass authentication, anti-bot protection or access restrictions. Real casino
    providers (Pragmatic Play, Evolution, Playtech) stay **disabled** with a documented
    blocker unless an authorised feed is configured. Never fabricate provider APIs.
-3. Simulated data is always labelled `is_simulated: true` and shown with a SIMULATED badge.
+3. Simulated data is always labelled `is_simulated: true` and shown with a SIMULATED badge. Replayed
+   recordings are labelled `is_replay: true` (REPLAY badge), make `data_mode` `mixed`, and never raise alerts.
 4. Never assume the identity of an unobserved card. Accuracy > table count.
 5. No recommendation (`wager.amount == 0`, condition `grey`) when: count status != `valid`,
    rules unconfirmed/unsupported, data stale, disconnected, or estimated advantage <= 0.
@@ -143,6 +144,11 @@ blackjack-radar/
 
 All money values are in the table currency; fractions (advantage) are decimals (0.01 = 1%).
 
+Request guard: every unsafe request (POST/PUT/PATCH/DELETE under `/api`) must come from the server's own
+origin or one in `BJR_CORS_ORIGINS` (else 403) and carry `Content-Type: application/json` (else 415), body-less
+actions included (send `{}`). `/ws` handshakes from foreign origins are closed with 1008. Non-finite numbers
+(NaN/inf) in request bodies are rejected with 422.
+
 * `GET /api/health` -> `{status, version, data_mode: "simulated"|"live"|"mixed"|"none", uptime_s}`
 * `GET /api/system` -> `{cpu_pct, ram_pct, process_rss_mb, workers_active, worker_limit, tables_monitored,
    events_per_s, latency_ms_avg, latency_ms_p95, ws_clients, db_url_kind}`
@@ -151,7 +157,8 @@ All money values are in the table currency; fractions (advantage) are decimals (
 * `GET /api/tables/{table_id}` -> `TableDetail` (= TableRow + `history`, `cards`, `shoes`, `errors`,
   `advantage_curve: [{tc, ev, se}]`, `strategy_chart`)
 * `GET|PUT /api/settings` -> `{counting_system, tc_rounding, deck_estimation, worker_limit, stale_after_s,
-   min_card_confidence, flag_card_confidence, shuffle_confirm_threshold}`
+   min_card_confidence, flag_card_confidence, shuffle_confirm_threshold}`; the PUT response adds
+   `counts_restarted: bool` (true when a counting change restarted every table's count as incomplete)
 * `GET|PUT /api/betting/config` -> `BettingConfig`
 * `GET /api/alerts?limit=200` -> `Alert[]` ; `GET|PUT /api/alerts/config` -> `AlertConfig`; `POST /api/alerts/test`
 * `POST /api/sim/run` (body `SimConfig` subset) -> `{run_id}`; `GET /api/sim/runs`; `GET /api/sim/runs/{id}` ->
@@ -176,7 +183,11 @@ All money values are in the table currency; fractions (advantage) are decimals (
   "advantage": { /* AdvantageEstimate */ },
   "wager": { /* WagerSuggestion */ },
   "condition": "green" | "yellow" | "red" | "grey", "condition_reason": "…",
-  "sources": [{"casino": "…", "url": "…"}]
+  "sources": [{"casino": "…", "url": "…"}],
+  "source": "structured" | "vision" | "simulated" | "replay" | "manual", "is_replay": false,
+  "source_lag_s": 0.2,   /* how far the source's own event timestamps trail wall clock; large lag => stale */
+  "monitor_state": "…", "recovered": false, "events_per_s": 3.1, "events_total": 812,
+  "reconnect_attempts": 0, "last_error": null
 }
 ```
 

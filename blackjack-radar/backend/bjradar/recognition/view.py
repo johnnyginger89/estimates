@@ -37,9 +37,10 @@ downscaled gradient images (a coarse scale search, then a fine one). The result
   now are; regions that are no longer (fully) inside the frame are reported in
   ``hidden`` (cards there can come and go unseen);
 * ``"lost"`` - not registrable (camera cut, close-up, overlay, other scene; a
-  move needs a stronger match than the still framing, ``moved_min_response``),
-  or a move that cuts off most of the table: the frame does not show the table -
-  it can never end a round (a view gap);
+  move needs a stronger match than the still framing, ``moved_min_response``,
+  and a weak one must be confirmed by the same transform in the previous frame,
+  ``moved_confirm_response``), or a move that cuts off most of the table: the
+  frame does not show the table - it can never end a round (a view gap);
 * ``"unknown"`` - no reference yet / registration disabled: treated as still.
 """
 
@@ -200,6 +201,13 @@ class RegistrationConfig:
     #: a registration away from the canonical framing ("moved") needs this response (synthetic presets:
     #: >= 0.30 for pans / zooms of the table under heavy noise, <= 0.19 for close-ups)
     moved_min_response: float = 0.25
+    #: ... and, below ``moved_confirm_response``, the same transform (every dealer / seat region centre
+    #: within ``confirm_px`` pixels - the presets' frame-to-frame jitter stays below it) in the previous
+    #: frame too: under heavy noise the weakly textured, periodic felt (seat circles) gives isolated
+    #: spurious registrations of 0.28 - 0.32 while the camera has not moved, and true moves 0.30 and
+    #: up; an unconfirmed one makes the frame "lost" (ignored)
+    moved_confirm_response: float = 0.45
+    confirm_px: float = 32.0
     #: a moved view that cuts off more than this fraction of the dealer / seat regions does not show
     #: the table ("lost")
     max_hidden_frac: float = 0.5
@@ -305,6 +313,7 @@ class CameraRegistration:
         self._n_ref = 0
         self._hann: Optional[np.ndarray] = None
         self._shape: Optional[tuple[int, int]] = None
+        self._candidate: Optional[ViewRegistration] = None  # last frame's weak move (``moved_confirm_response``)
         self.last = ViewRegistration()
 
     @property
@@ -314,6 +323,7 @@ class CameraRegistration:
     def reset(self) -> None:
         self._num = self._den = self._ref = None
         self._n_ref = 0
+        self._candidate = None
         self.last = ViewRegistration()
 
     # ------------------------------------------------------------------ features
@@ -394,6 +404,7 @@ class CameraRegistration:
         cx, cy = w / 2.0, h / 2.0
         tx = f * (s * (dx - cx) + cx)
         ty = f * (s * (dy - cy) + cy)
+        candidate, self._candidate = self._candidate, None
         if resp < cfg.min_response:
             self.last = ViewRegistration("lost", s, tx, ty, resp)
             return self.last
@@ -413,8 +424,26 @@ class CameraRegistration:
         n_regions = sum(1 for kind, _, _ in self.layout.card_regions() if kind != "burn")
         if len(reg.hidden) > cfg.max_hidden_frac * n_regions:
             reg.status = "lost"
+        else:
+            # a weak move is trusted only when the previous frame registered the same transform
+            self._candidate = reg
+            if resp < cfg.moved_confirm_response and (candidate is None or not self._same_transform(candidate, reg, W, H)):
+                reg = replace(reg, status="lost")
         self.last = reg
         return reg
+
+    def _same_transform(self, a: ViewRegistration, b: ViewRegistration, W: int, H: int) -> bool:
+        """Every dealer / seat region centre maps to within ``confirm_px`` pixels under both transforms."""
+        lim = self.config.confirm_px
+        for kind, _, rect in self.layout.card_regions():
+            if kind == "burn":
+                continue
+            x0, y0, x1, y1 = rect.to_px(W, H)
+            x, y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            pa, pb = a.to_frame(x, y), b.to_frame(x, y)
+            if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) > lim:
+                return False
+        return True
 
     def _refine(self, feat: np.ndarray, reg: ViewRegistration, W: int, H: int) -> Optional[np.ndarray]:
         """ECC (affine) refinement of a coarse registration on the gradient images; None if it does not

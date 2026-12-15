@@ -237,21 +237,23 @@ def test_ghosts_outlive_any_empty_run_and_round_end_is_not_repeated(n_empty):
 
 
 def test_new_round_dealt_one_card_at_a_time_after_long_idle_is_not_a_ghost():
-    # the next round's cards land on the old spots with the same values, one card at a time
+    # the next round's first two cards land on the old spots with the same values, one card at a time
+    # (in dealing order); its third card differs. (Three or more same-value cards back on their spots
+    # are the old round coming back into view: see test_vision_robustness, ``ghost_match_cards``.)
     tr = make()
     clk = Clock()
     x2, y2 = seat_xy(2)
     dx, dy = DEALER
     cards = [det(dx, dy, "5"), det(x2, y2, "6"), det(x2 + 32, y2, "4")]
     evs = clk.run(tr, [cards] * 6) + clk.run(tr, [[]] * 20)
-    order = [cards[1], cards[0], cards[2]]
+    order = [cards[1], cards[0], det(x2 + 32, y2, "9")]
     for n in range(1, 4):
         evs += clk.run(tr, [order[:n]] * 4)
     evs += clk.run(tr, [[]] * 6)
     assert not kinds(evs, ConnectionLost, CardMissed)
     assert len(observed(evs)) == 6 and len(kinds(evs, RoundStarted)) == 2 and len(kinds(evs, RoundEnded)) == 2
     snap = feed(evs).snapshot()
-    assert snap.cards_counted == 6 and snap.running_count == 6 and snap.status is CountStatus.VALID
+    assert snap.cards_counted == 6 and snap.running_count == 5 and snap.status is CountStatus.VALID
 
 
 def test_camera_pan_mid_round_does_not_recount_the_cards():
@@ -404,9 +406,10 @@ def test_unreadable_same_value_neighbour_seen_together_is_missed_not_dropped():
     assert feed(evs).snapshot().status is CountStatus.INVALID
 
 
-@pytest.mark.parametrize("s3", [["Kc", "Td", "Qh", "Jc"], ["5c", "5d", "6h", "6c"]])
+@pytest.mark.parametrize("s3", [["2c", "2d", "2h", "2s"], ["5c", "5d", "6h", "6c"]])
 def test_tight_fan_of_same_values_is_counted_or_invalidated(s3):
-    # vision#2 residual: same-value cards fanned at 0.30 card widths, default layout (no fan offset)
+    # vision#2 residual: same-value cards fanned at 0.30 card widths, default layout (no fan offset).
+    # (The hand must be one blackjack allows: four ten-value cards - a hit after a bust - invalidate.)
     steps = [(TableVisualState(), 3)] + [
         (TableVisualState(dealer=["9h"], seats={3: [HandVisual(s3[:n])]}), 5) for n in range(2, 5)
     ] + [(TableVisualState(), 6)]

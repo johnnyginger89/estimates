@@ -171,7 +171,7 @@ Every setting can be set by environment variable (prefix `BJR_`, see `backend/bj
 
 ```bash
 cd backend
-python -m pytest -q -m "not slow"      # 434 tests, about 2.5 min
+python -m pytest -q -m "not slow"      # 567 tests, about 5 min on 4 cores
 python -m pytest -q -m slow            # long statistical / vision sweeps
 BJR_TEST_POSTGRES_URL=postgresql+asyncpg://... python -m pytest -q tests/test_storage.py
 
@@ -200,7 +200,7 @@ What the tests cover:
   - alerts dedupe and re-arm;
   - paper ledger statistics, analytics and CSV export;
   - every API endpoint and the WebSocket.
-- **Dashboard:** frontend unit tests (86) and a live end-to-end run.
+- **Dashboard:** frontend unit tests (109) and a live end-to-end run.
 - **Regressions:** each defect found in review has its own test (`tests/test_review_regressions.py`).
 
 ## Measured performance

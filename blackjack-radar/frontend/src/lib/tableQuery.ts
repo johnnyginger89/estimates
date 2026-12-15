@@ -58,6 +58,14 @@ export const EMPTY_FILTERS: TableFilters = {
   hideUnsupported: false,
 };
 
+/**
+ * Estimated advantage usable for ranking / filtering: a grey row has no
+ * trustworthy signal, so its (possibly positive) estimate never ranks it.
+ */
+export function rankableAdvantage(row: TableRow): number | null {
+  return row.advantage && row.condition !== "grey" ? row.advantage.mean : null;
+}
+
 export const CONDITION_RANK: Record<Condition, number> = { green: 3, yellow: 2, red: 1, grey: 0 };
 const CONNECTION_RANK: Record<string, number> = { connected: 2, reconnecting: 1, disconnected: 0 };
 
@@ -87,7 +95,7 @@ export function sortValue(row: TableRow, key: SortKey, age: number | null): numb
     case "penetration":
       return c.penetration_pct;
     case "advantage":
-      return row.advantage ? row.advantage.mean : null;
+      return rankableAdvantage(row);
     case "confidence":
       return c.confidence;
     case "wager":
@@ -130,7 +138,7 @@ export function sortRows(rows: TableRow[], sort: SortState, ages: Record<string,
       }
       const cond = CONDITION_RANK[y.row.condition] - CONDITION_RANK[x.row.condition];
       if (cond !== 0) return cond;
-      const adv = (y.row.advantage?.mean ?? -Infinity) - (x.row.advantage?.mean ?? -Infinity);
+      const adv = (rankableAdvantage(y.row) ?? -Infinity) - (rankableAdvantage(x.row) ?? -Infinity);
       if (adv !== 0 && Number.isFinite(adv)) return adv;
       const name = x.row.table_name.localeCompare(y.row.table_name);
       return name !== 0 ? name : x.i - y.i;
@@ -157,7 +165,8 @@ export function filterRows(rows: TableRow[], f: TableFilters): TableRow[] {
       if (r.count.true_count === null || r.count.status === "unsupported" || r.count.true_count < f.minTrueCount) return false;
     }
     if (f.minAdvantage !== null) {
-      if (!r.advantage || r.advantage.mean < f.minAdvantage) return false;
+      const a = rankableAdvantage(r);
+      if (a === null || a < f.minAdvantage) return false;
     }
     if (f.minPenetration !== null && r.count.penetration_pct < f.minPenetration) return false;
     if (f.minConfidence !== null && r.count.confidence < f.minConfidence) return false;
@@ -183,7 +192,7 @@ export interface Summary {
   yellow: number;
   red: number;
   grey: number;
-  /** best true count among rows with a valid count */
+  /** best true count among non-grey rows with a valid count */
   bestTc: { value: number; row: TableRow } | null;
   /** best mean advantage among recommendable (non-grey) rows */
   bestAdvantage: { value: number; row: TableRow } | null;
@@ -195,7 +204,7 @@ export function summarize(rows: TableRow[]): Summary {
   for (const r of rows) {
     s[r.condition]++;
     if (r.is_simulated) s.simulated++;
-    if (r.count.status === "valid" && r.count.true_count !== null) {
+    if (r.count.status === "valid" && r.count.true_count !== null && r.condition !== "grey") {
       if (!s.bestTc || r.count.true_count > s.bestTc.value) s.bestTc = { value: r.count.true_count, row: r };
     }
     if (r.advantage && r.condition !== "grey") {

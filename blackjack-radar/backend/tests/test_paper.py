@@ -123,8 +123,11 @@ def test_summary_statistics_are_exact_for_known_outcomes():
     mean = 1.0
     sd = math.sqrt(sum((x - mean) ** 2 for x in nets) / 4)
     assert s["sd_per_bet"] == pytest.approx(sd)
-    half = 1.96 * sd / math.sqrt(5)
+    # < 30 settled bets: the CI uses the model SD (sqrt(1.3) x average bet), like the risk of ruin
+    sd_model = math.sqrt(1.3) * 20.0
+    half = 1.96 * sd_model / math.sqrt(5)
     assert s["ci95_mean_net_per_bet"] == pytest.approx([mean - half, mean + half])
+    assert "model SD" in s["ci_basis"]
     assert 0.0 <= s["risk_of_ruin"] <= 1.0
     assert s["session_pnl"] == pytest.approx(5.0) and s["daily_pnl"] == pytest.approx(5.0)
     led.reset(500)

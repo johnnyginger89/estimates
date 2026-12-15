@@ -37,6 +37,7 @@ from sqlalchemy import Integer, cast, create_engine, delete, event, func, select
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from .models import AlertRow, Base, CardEventRow, HistoryPointRow, PaperBetRow, SettingRow, ShoeRow, SimRunRow, TableRecord
 
@@ -98,12 +99,23 @@ class Store:
         self._async_engine: Optional[AsyncEngine] = None
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._loop_thread: Optional[_LoopThread] = None
+        #: in-memory SQLite: one shared connection, every operation inline (see below)
+        self._memory = False
         if self.dialect == "sqlite":
             u = make_url(url)
             db = u.database or ""
             if db and db != ":memory:" and not db.startswith("file:"):
                 Path(db).parent.mkdir(parents=True, exist_ok=True)
-            self._sync_engine = create_engine(u.set(drivername="sqlite"), echo=echo, connect_args={"check_same_thread": False})
+            if db in ("", ":memory:"):
+                # A private in-memory database exists per *connection*; the default pool gives each
+                # thread its own connection, so reads (on the reader thread) would see an empty DB.
+                # Use a single shared connection and run every operation inline on the caller's thread.
+                self._memory = True
+                self._sync_engine = create_engine(
+                    u.set(drivername="sqlite"), echo=echo, connect_args={"check_same_thread": False}, poolclass=StaticPool
+                )
+            else:
+                self._sync_engine = create_engine(u.set(drivername="sqlite"), echo=echo, connect_args={"check_same_thread": False})
 
             @event.listens_for(self._sync_engine, "connect")
             def _pragmas(dbapi_conn, _rec):  # pragma: no cover - trivial
@@ -127,7 +139,7 @@ class Store:
         convoys with a CPU-bound event loop. SQLite reads run on a dedicated thread.
         PostgreSQL operations run on the database event-loop thread.
         """
-        if self._sync_engine is not None and write:
+        if self._sync_engine is not None and (write or self._memory):
             return self._sync_call(fn, args)
         if self._sync_engine is not None:
             with self._lock:

@@ -40,6 +40,18 @@ describe("api requests", () => {
     expect((init?.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
   });
 
+  it("sends an empty JSON body with a JSON content type on body-less actions (server CSRF guard)", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.paperReset();
+    await api.testAlert();
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init?.method).toBe("POST");
+      expect(init?.body).toBe("{}");
+      expect((init?.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
+    }
+  });
+
   it("encodes path parameters", async () => {
     const fetchMock = vi.fn(async (_url: string) => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);

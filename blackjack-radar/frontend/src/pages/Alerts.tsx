@@ -12,6 +12,8 @@ import { useNow } from "../hooks/useNow";
 import { fmtAge, fmtDateTime } from "../lib/format";
 import { COLORS } from "../lib/theme";
 
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
 const SEVERITY_COLOR: Record<AlertSeverity, string> = { opportunity: COLORS.green, warning: COLORS.yellow, info: COLORS.accent };
 const ALL_KINDS: { kind: AlertKind; label: string }[] = [
   { kind: "true_count", label: "True count threshold" },
@@ -200,21 +202,24 @@ function AlertConfigForm() {
         <Toggle id="ac-enabled" checked={draft.enabled} onChange={(v) => set("enabled", v)} label="Alerts enabled" />
         <div className="grid grid-cols-2 gap-2">
           <Field label="True count threshold" htmlFor="ac-tc" hint="alert when TC rises to ≥ this">
-            <NumberInput id="ac-tc" value={draft.true_count_threshold} step={0.5} onChange={(v) => set("true_count_threshold", v ?? 0)} />
+            <NumberInput id="ac-tc" value={draft.true_count_threshold} step={0.5} min={-20} max={20} onChange={(v) => set("true_count_threshold", clamp(v ?? 0, -20, 20))} />
           </Field>
           <Field label="Re-arm hysteresis (TC)" htmlFor="ac-rearm" hint="re-arms below threshold − this">
-            <NumberInput id="ac-rearm" value={draft.true_count_rearm} step={0.25} min={0} onChange={(v) => set("true_count_rearm", Math.max(0, v ?? 0))} />
+            <NumberInput id="ac-rearm" value={draft.true_count_rearm} step={0.25} min={0} max={20} onChange={(v) => set("true_count_rearm", clamp(v ?? 0, 0, 20))} />
           </Field>
           <Field label="Advantage threshold (%)" htmlFor="ac-adv">
             <NumberInput
               id="ac-adv"
               value={+(draft.advantage_threshold * 100).toFixed(4)}
               step={0.1}
-              onChange={(v) => set("advantage_threshold", (v ?? 0) / 100)}
+              min={0.01}
+              max={100}
+              // the server refuses ≤ 0: an "advantage" alert at or below break-even would be noise
+              onChange={(v) => set("advantage_threshold", clamp(v ?? 0.01, 0.01, 100) / 100)}
             />
           </Field>
           <Field label="Cooldown per table (s)" htmlFor="ac-cd">
-            <NumberInput id="ac-cd" value={draft.cooldown_s} step={10} min={0} onChange={(v) => set("cooldown_s", Math.max(0, v ?? 0))} />
+            <NumberInput id="ac-cd" value={draft.cooldown_s} step={10} min={0} max={604800} onChange={(v) => set("cooldown_s", clamp(v ?? 0, 0, 604800))} />
           </Field>
         </div>
         <Toggle id="ac-green" checked={draft.require_green} onChange={(v) => set("require_green", v)} label="Advantage alerts only when the 95% interval is above zero (green)" />

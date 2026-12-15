@@ -105,8 +105,43 @@ async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFA
 }
 
 const get = <T>(path: string, signal?: AbortSignal) => request<T>(path, signal ? { signal } : {});
+// Always JSON (also for body-less POSTs): the backend requires Content-Type
+// application/json on state-changing requests, which a cross-site page cannot send
+// without a CORS preflight.
 const send = <T>(method: "POST" | "PUT", path: string, body?: unknown) =>
-  request<T>(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+  request<T>(path, { method, body: JSON.stringify(body === undefined ? {} : body) });
+
+/**
+ * The editable keys of GET|PUT /api/settings (ARCHITECTURE.md). The backend
+ * rejects any other key on PUT (extra="forbid"), and PUT may answer with
+ * response-only fields such as `counts_restarted`, so the settings object is
+ * whitelisted in both directions.
+ */
+export const SETTINGS_KEYS = [
+  "counting_system",
+  "tc_rounding",
+  "deck_estimation",
+  "worker_limit",
+  "stale_after_s",
+  "min_card_confidence",
+  "flag_card_confidence",
+  "shuffle_confirm_threshold",
+] as const satisfies readonly (keyof AppSettings)[];
+
+/** Only the editable settings keys of `obj` (response-only / unknown fields are dropped). */
+export function pickSettings(obj: unknown): AppSettings {
+  const out: Record<string, unknown> = {};
+  if (typeof obj === "object" && obj !== null) {
+    for (const k of SETTINGS_KEYS) if (k in obj) out[k] = (obj as Record<string, unknown>)[k];
+  }
+  return out as unknown as AppSettings;
+}
+
+export interface SaveSettingsResult {
+  settings: AppSettings;
+  /** the change restarted every table's count (counting system / rounding / deck estimation changed) */
+  countsRestarted: boolean;
+}
 
 export const api = {
   health: (signal?: AbortSignal) => get<Health>("/api/health", signal),
@@ -116,8 +151,12 @@ export const api = {
   tables: (signal?: AbortSignal) => get<TableRow[]>("/api/tables", signal),
   table: (id: string, signal?: AbortSignal) => get<TableDetail>(`/api/tables/${encodeURIComponent(id)}`, signal),
 
-  settings: (signal?: AbortSignal) => get<AppSettings>("/api/settings", signal),
-  saveSettings: (s: AppSettings) => send<AppSettings>("PUT", "/api/settings", s),
+  settings: async (signal?: AbortSignal): Promise<AppSettings> => pickSettings(await get<unknown>("/api/settings", signal)),
+  saveSettings: async (s: AppSettings): Promise<SaveSettingsResult> => {
+    const res = await send<unknown>("PUT", "/api/settings", pickSettings(s));
+    const restarted = typeof res === "object" && res !== null && (res as Record<string, unknown>).counts_restarted === true;
+    return { settings: pickSettings(res), countsRestarted: restarted };
+  },
 
   bettingConfig: (signal?: AbortSignal) => get<BettingConfig>("/api/betting/config", signal),
   saveBettingConfig: (c: BettingConfig) => send<BettingConfig>("PUT", "/api/betting/config", c),

@@ -113,9 +113,17 @@ async def export_rows(kind: str, manager, store=None, *, limit: Optional[int] = 
     return rows[-limit:] if limit else rows
 
 
+#: leading characters that make a spreadsheet treat a cell as a formula (CSV / formula injection)
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
 def _cell(v: Any) -> Any:
     if isinstance(v, (dict, list, tuple)):
-        return json.dumps(v, separators=(",", ":"), default=str)
+        v = json.dumps(v, separators=(",", ":"), default=str)
+    if isinstance(v, str) and v.startswith(_FORMULA_PREFIXES):
+        # table / casino names and URLs come from external feeds and replay files: neutralise
+        # anything a spreadsheet would evaluate (numbers are written as numbers, untouched)
+        return "'" + v
     return v
 
 

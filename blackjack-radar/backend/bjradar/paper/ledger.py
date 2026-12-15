@@ -16,7 +16,8 @@ remaining composition. The result is labelled ``outcome_basis =
 Summary statistics (:meth:`PaperLedger.summary`): bankroll, net, ROI, total EV vs
 realised, standard deviation per bet, maximum drawdown, risk of ruin (diffusion
 approximation with the model EV and the observed SD) and 95 % confidence
-intervals of the realised mean.
+intervals of the realised mean (both use the model SD below 30 settled bets,
+see ``risk_of_ruin_basis`` / ``ci_basis``).
 """
 
 from __future__ import annotations
@@ -93,6 +94,8 @@ class PaperLedger:
         self.bets: list[PaperBet] = []
         self._open: dict[str, PaperBet] = {}
         self.session_start = clock()
+        #: incremented on every change (consumers cache derived figures against it)
+        self.revision = 0
 
     # ------------------------------------------------------------------ lifecycle
     def set_enabled(self, enabled: bool) -> None:
@@ -101,24 +104,34 @@ class PaperLedger:
         self.enabled = enabled
 
     def reset(self, bankroll: Optional[float] = None) -> None:
+        self.revision += 1
         self.bets.clear()
         self._open.clear()
         if bankroll is not None:
             self.bankroll_start = float(bankroll)
         self.session_start = self.clock()
 
-    def load(self, rows: list[dict]) -> None:
-        """Restore persisted bets (open bets from a previous run are voided)."""
+    def load(self, rows: list[dict]) -> list[PaperBet]:
+        """Restore persisted bets. Open bets from a previous run are voided; the voided bets are
+        returned so that the caller can persist the change (``on_change`` is usually not wired yet
+        at load time, so without that the database would keep them ``open`` forever)."""
+        self.revision += 1
         self.bets = []
+        self._open.clear()
+        voided: list[PaperBet] = []
         for r in sorted(rows, key=lambda x: x["ts"]):
             bet = PaperBet(**{k: v for k, v in r.items() if k in PaperBet.model_fields})
             if bet.status == "open":
                 bet.status = "void"
+                bet.settled_ts = bet.settled_ts or self.clock()
                 bet.detail = {**bet.detail, "void_reason": "monitor restarted before settlement"}
                 self._changed(bet)
+                voided.append(bet)
             self.bets.append(bet)
+        return voided
 
     def _changed(self, bet: PaperBet) -> None:
+        self.revision += 1
         if self.on_change is not None:
             self.on_change(bet)
 
@@ -243,7 +256,9 @@ class PaperLedger:
             trough_dd = max(trough_dd, peak - cum)
         bankroll = self.bankroll_start + net
         ev_per_bet = ev_total / n if n else 0.0
-        half = 1.96 * sd / math.sqrt(n) if n > 1 else None
+        # same SD basis as the risk of ruin: with < 30 settled bets the observed SD is unreliable
+        # (e.g. two identical outcomes give SD 0 and a zero-width "95 % CI"), so the model SD is used
+        half = 1.96 * sd_used / math.sqrt(n) if n >= 1 and sd_used > 0 else None
         return {
             "is_hypothetical": True,
             "outcome_basis": OUTCOME_BASIS,
@@ -263,6 +278,8 @@ class PaperLedger:
             "sd_total": sd * math.sqrt(n) if n else 0.0,
             "ci95_mean_net_per_bet": [mean - half, mean + half] if half is not None else None,
             "ci95_net_total": [n * (mean - half), n * (mean + half)] if half is not None else None,
+            "ci_basis": "normal approximation, "
+            + ("observed SD" if n >= 30 else "model SD (sqrt(1.3) x average bet; < 30 settled bets)"),
             "max_drawdown": trough_dd,
             "risk_of_ruin": risk_of_ruin(ev_per_bet, sd_used, bankroll) if n else None,
             "risk_of_ruin_basis": "diffusion approximation: model EV per bet, "

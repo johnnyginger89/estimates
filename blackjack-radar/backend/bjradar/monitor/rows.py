@@ -5,13 +5,22 @@ from __future__ import annotations
 from typing import Optional
 
 from bjradar.betting.strategy import BettingConfig, WagerSuggestion, suggest_wager
+from bjradar.core.events import EventSource
 from bjradar.core.rules import ShuffleMethod, TableRules
 from bjradar.core.shoe import CountSnapshot, ShoeTracker
 from bjradar.ev.advantage import AdvantageEstimate, estimate_advantage
 
 from ..providers.base import TableDescriptor
 
-__all__ = ["shuffle_method_blocker", "derive_shoe_status", "condition_reason", "evaluate_table"]
+__all__ = ["shuffle_method_blocker", "derive_shoe_status", "condition_reason", "evaluate_table", "REPLAY_BLOCKER", "is_replay"]
+
+#: blocker of every table whose data comes from a replayed recording (rules 6 / 7: never live)
+REPLAY_BLOCKER = "Replayed recording - historical data, not a live table"
+
+
+def is_replay(desc: TableDescriptor) -> bool:
+    """Whether the table's data is a replay of a recorded session (never live data)."""
+    return desc.source == EventSource.REPLAY
 
 
 def shuffle_method_blocker(rules: TableRules, tracker: ShoeTracker) -> Optional[str]:
@@ -74,11 +83,19 @@ def evaluate_table(
     session_pnl: float = 0.0,
     daily_pnl: float = 0.0,
     extra_blockers: Optional[list[str]] = None,
+    bankroll: Optional[float] = None,
 ) -> tuple[AdvantageEstimate, WagerSuggestion]:
-    """Advantage estimate + hypothetical wager for one table (rule 5: grey -> no wager)."""
+    """Advantage estimate + hypothetical wager for one table (rule 5: grey -> no wager).
+
+    ``bankroll`` overrides ``betting.bankroll`` (e.g. the current paper bankroll).
+    A replayed recording is always grey: historical data never yields a wager
+    or an opportunity alert.
+    """
     rules = desc.rules
     est = estimate_advantage(snap, rules, stale=stale, connected=connected, min_confidence=betting.min_confidence)
     blockers = list(extra_blockers or [])
+    if is_replay(desc):
+        blockers.insert(0, REPLAY_BLOCKER)
     sm = shuffle_method_blocker(rules, tracker)
     if sm:
         blockers.append(sm)
@@ -100,5 +117,6 @@ def evaluate_table(
         table_max=desc.max_bet,
         session_pnl=session_pnl,
         daily_pnl=daily_pnl,
+        bankroll=bankroll,
     )
     return est, wager

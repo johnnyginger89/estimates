@@ -62,6 +62,14 @@ export function SimBadge({ compact }: { compact?: boolean }) {
   );
 }
 
+export function ReplayBadge() {
+  return (
+    <Chip color={COLORS.sim} title="Replay of a recorded session. Not live data.">
+      REPLAY
+    </Chip>
+  );
+}
+
 export function ConditionChip({ condition, reason }: { condition: Condition; reason?: string }) {
   return (
     <Chip color={CONDITION_COLOR[condition]} title={reason || CONDITION_LABEL[condition]}>
@@ -225,6 +233,7 @@ export function RangeBar({
   span = 0.03,
   width = 90,
   height = 8,
+  muted = false,
 }: {
   mean: number;
   lo: number;
@@ -232,11 +241,13 @@ export function RangeBar({
   span?: number;
   width?: number;
   height?: number;
+  /** no trustworthy signal (grey condition): never colour the range as favourable */
+  muted?: boolean;
 }) {
   const x = (v: number) => ((Math.max(-span, Math.min(span, v)) + span) / (2 * span)) * width;
-  const color = lo > 0 ? COLORS.green : mean > 0 ? COLORS.yellow : COLORS.red;
+  const color = muted ? COLORS.fgMute : lo > 0 ? COLORS.green : mean > 0 ? COLORS.yellow : COLORS.red;
   return (
-    <svg width={width} height={height + 4} role="img" aria-label={`range ${lo} to ${hi}`} className="shrink-0 overflow-visible">
+    <svg width={width} height={height + 4} role="img" aria-label={`range ${lo} to ${hi}`} data-muted={muted ? "true" : undefined} className="shrink-0 overflow-visible">
       <rect x={0} y={2} width={width} height={height} fill="#141a23" stroke="#222b37" />
       <rect x={x(lo)} y={2} width={Math.max(1, x(hi) - x(lo))} height={height} fill={`${color}55`} />
       <line x1={x(0)} x2={x(0)} y1={0} y2={height + 4} stroke="#66717f" strokeDasharray="2 1" />

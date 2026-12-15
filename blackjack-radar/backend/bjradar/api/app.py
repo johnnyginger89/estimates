@@ -8,15 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, ValidationError
+from starlette.datastructures import Headers
 
 from bjradar.betting.strategy import BettingConfig
 from bjradar.core.counting import SYSTEMS, DeckEstimation, TrueCountRounding
@@ -36,13 +41,14 @@ __all__ = ["create_app"]
 
 
 class SettingsUpdate(BaseModel):
-    model_config = {"extra": "forbid"}
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
 
     counting_system: Optional[str] = None
     tc_rounding: Optional[TrueCountRounding] = None
     deck_estimation: Optional[DeckEstimation] = None
     worker_limit: Optional[int] = Field(None, ge=1, le=10_000)
-    stale_after_s: Optional[float] = Field(None, gt=0)
+    #: bounded: a huge value would effectively disable the staleness guard
+    stale_after_s: Optional[float] = Field(None, gt=0, le=3600)
     min_card_confidence: Optional[float] = Field(None, ge=0, le=1)
     flag_card_confidence: Optional[float] = Field(None, ge=0, le=1)
     shuffle_confirm_threshold: Optional[float] = Field(None, gt=0, le=1)
@@ -53,8 +59,127 @@ class PaperEnable(BaseModel):
 
 
 class ComparePenetration(BaseModel):
+    model_config = {"allow_inf_nan": False}
+
     config: dict[str, Any] = Field(default_factory=dict)
     penetrations: list[float]
+
+
+# ---------------------------------------------------------------------------- input hygiene
+def _json_safe(obj: Any) -> Any:
+    """Replace non-finite floats (not representable in JSON) by their string form."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def _errors(exc: ValidationError) -> list:
+    return _json_safe(jsonable_encoder(exc.errors(include_url=False, include_context=False)))
+
+
+def _non_finite(obj: Any, path: str = "") -> list[str]:
+    """Dotted paths of every non-finite number in ``obj``."""
+    if isinstance(obj, float):
+        return [] if math.isfinite(obj) else [path or "body"]
+    if isinstance(obj, dict):
+        return [p for k, v in obj.items() for p in _non_finite(v, f"{path}.{k}" if path else str(k))]
+    if isinstance(obj, (list, tuple)):
+        return [p for i, v in enumerate(obj) for p in _non_finite(v, f"{path}.{i}" if path else str(i))]
+    return []
+
+
+def _require_finite(*objs: Any) -> None:
+    """422 when a (validated) config contains NaN / +-inf: such values silently disable limits and guards."""
+    bad = [p for o in objs for p in _non_finite(o)]
+    if bad:
+        raise HTTPException(422, [{"loc": ["body", *p.split(".")], "msg": "Input should be a finite number", "type": "finite_number"} for p in bad])
+
+
+def _require_object(body: Any) -> dict:
+    if not isinstance(body, dict):
+        raise HTTPException(422, "request body must be a JSON object")
+    return body
+
+
+# ---------------------------------------------------------------------------- CSRF / origin guard
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _origin_of(headers: Headers) -> Optional[str]:
+    """The request's ``Origin`` or, without one, the scheme+host of its ``Referer`` (None: neither sent)."""
+    origin = headers.get("origin")
+    if origin is not None:
+        return origin.strip()
+    referer = headers.get("referer")
+    if referer:
+        parts = urlsplit(referer.strip())
+        return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else "null"
+    return None
+
+
+def origin_allowed(origin: str, headers: Headers, allowed: Iterable[str]) -> bool:
+    """Same host as the server (``Host`` / ``X-Forwarded-Host``) or listed in ``cors_origins``."""
+    allowed = {a.strip().rstrip("/").lower() for a in allowed}
+    if "*" in allowed:
+        return True
+    o = origin.strip().rstrip("/").lower()
+    if o in allowed:
+        return True
+    parts = urlsplit(o)
+    if parts.scheme not in ("http", "https", "ws", "wss") or not parts.netloc:
+        return False  # includes the opaque origin "null" (sandboxed frames, file://, data:)
+    hosts = [headers.get("host") or ""]
+    fwd = headers.get("x-forwarded-host")  # cannot be set by a cross-site simple request
+    if fwd:
+        hosts.extend(fwd.split(","))
+    return parts.netloc in {h.strip().lower() for h in hosts if h.strip()}
+
+
+class CSRFGuard:
+    """Rejects cross-site state-changing requests (pure ASGI middleware, HTTP only).
+
+    * ``POST|PUT|PATCH|DELETE`` whose ``Origin`` (or, without one, ``Referer``) is present and is
+      neither the server's own host nor in ``cors_origins`` -> 403. Browsers always send
+      ``Origin`` on cross-site POSTs, including form posts and ``fetch(..., {mode: "no-cors"})``.
+    * Under ``/api``: ``Content-Type: application/json`` is required, with or without a body
+      -> otherwise 415. HTML forms can only produce urlencoded / multipart / text/plain, and a
+      cross-site ``fetch`` with a JSON content type needs a CORS preflight, which is not granted.
+
+    CORS alone does not prevent these: it only withholds the *response* of a simple request.
+    The WebSocket handshake is checked in the ``/ws`` handler.
+    """
+
+    def __init__(self, app, allowed_origins: Iterable[str]) -> None:
+        self.app = app
+        self.allowed = list(allowed_origins)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and scope.get("method", "GET").upper() in _UNSAFE_METHODS:
+            headers = Headers(scope=scope)
+            problem = self._check(scope, headers)
+            if problem is not None:
+                status, msg = problem
+                log.warning("rejected %s %s: %s", scope.get("method"), scope.get("path"), msg)
+                await JSONResponse({"detail": msg}, status_code=status)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+    def _check(self, scope, headers: Headers) -> Optional[tuple[int, str]]:
+        origin = _origin_of(headers)
+        if origin is not None and not origin_allowed(origin, headers, self.allowed):
+            return 403, f"cross-origin request from {origin!r} rejected"
+        if not str(scope.get("path", "")).startswith("/api/"):
+            return None
+        # Every state-changing API request must declare JSON, even without a body: a
+        # cross-site page cannot send this content type without a CORS preflight.
+        ctype = headers.get("content-type")
+        if ctype is None or ctype.split(";", 1)[0].strip().lower() != "application/json":
+            return 415, "Content-Type must be application/json"
+        return None
 
 
 def _state(request_or_ws) -> AppState:
@@ -82,6 +207,8 @@ def create_app(
             await st.stop()
 
     app = FastAPI(title="Blackjack Radar", version="0.1.0", lifespan=lifespan)
+    # inner: the CSRF guard; outer: CORS (answers preflights)
+    app.add_middleware(CSRFGuard, allowed_origins=settings.cors_origins)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -89,6 +216,12 @@ def create_app(
         allow_methods=["GET", "PUT", "POST", "OPTIONS"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # like FastAPI's default handler, but a non-finite input (e.g. 1e309) cannot break the
+        # JSON encoding of the error (which would turn a 422 into a 500)
+        return JSONResponse({"detail": _json_safe(jsonable_encoder(exc.errors()))}, status_code=422)
 
     # ================================================================== health / system / providers
     @app.get("/api/health")
@@ -163,12 +296,15 @@ def create_app(
         return _state(request).manager.betting.model_dump(mode="json")
 
     @app.put("/api/betting/config")
-    async def put_betting(request: Request, body: dict = Body(...)) -> dict:
+    async def put_betting(request: Request, body: Any = Body(...)) -> dict:
         st = _state(request)
+        body = _require_object(body)
+        _require_finite(body)
         try:
             cfg = BettingConfig.model_validate({**st.manager.betting.model_dump(), **body})
         except ValidationError as exc:
-            raise HTTPException(422, exc.errors(include_url=False, include_context=False)) from exc
+            raise HTTPException(422, _errors(exc)) from exc
+        _require_finite(cfg.model_dump())
         st.manager.betting = cfg
         for t in st.manager.tables.values():
             t.dirty = True
@@ -194,13 +330,15 @@ def create_app(
         return {**st.alerts.config.model_dump(), "channel_status": st.alerts.channel_status()}
 
     @app.put("/api/alerts/config")
-    async def put_alert_config(request: Request, body: dict = Body(...)) -> dict:
+    async def put_alert_config(request: Request, body: Any = Body(...)) -> dict:
         st = _state(request)
-        body = {k: v for k, v in body.items() if k != "channel_status"}
+        body = {k: v for k, v in _require_object(body).items() if k != "channel_status"}
+        _require_finite(body)
         try:
             cfg = AlertConfig.model_validate({**st.alerts.config.model_dump(), **body})
         except ValidationError as exc:
-            raise HTTPException(422, exc.errors(include_url=False, include_context=False)) from exc
+            raise HTTPException(422, _errors(exc)) from exc
+        _require_finite(cfg.model_dump())
         st.alerts.config = cfg
         await st.persist_setting("alert_config", cfg.model_dump(mode="json"))
         return {**cfg.model_dump(), "channel_status": st.alerts.channel_status()}
@@ -213,13 +351,16 @@ def create_app(
 
     # ================================================================== simulations
     @app.post("/api/sim/run")
-    async def sim_run(request: Request, body: dict = Body(...)) -> dict:
+    async def sim_run(request: Request, body: Any = Body(...)) -> dict:
         st = _state(request)
+        body = _require_object(body)
+        _require_finite(body)
         try:
             cfg = st.sim_runs.validate(body)
         except (ValidationError, ValueError) as exc:
-            detail = exc.errors(include_url=False, include_context=False) if isinstance(exc, ValidationError) else str(exc)
+            detail = _errors(exc) if isinstance(exc, ValidationError) else str(exc)
             raise HTTPException(422, detail) from exc
+        _require_finite(cfg.model_dump())
         return {"run_id": st.sim_runs.submit(cfg)}
 
     @app.post("/api/sim/compare-penetration")
@@ -227,13 +368,15 @@ def create_app(
         st = _state(request)
         if not body.penetrations or len(body.penetrations) > 12:
             raise HTTPException(422, "penetrations must contain 1..12 values")
+        _require_finite(body.config)
         try:
             cfg = st.sim_runs.validate(body.config)
             for p in body.penetrations:
                 SimConfig.model_validate({**cfg.model_dump(), "penetration": p})
         except (ValidationError, ValueError) as exc:
-            detail = exc.errors(include_url=False, include_context=False) if isinstance(exc, ValidationError) else str(exc)
+            detail = _errors(exc) if isinstance(exc, ValidationError) else str(exc)
             raise HTTPException(422, detail) from exc
+        _require_finite(cfg.model_dump())
         return {"run_id": st.sim_runs.submit(cfg, penetrations=list(body.penetrations))}
 
     @app.get("/api/sim/runs")
@@ -298,6 +441,12 @@ def create_app(
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
         st = _state(ws)
+        origin = ws.headers.get("origin")
+        if origin is not None and not origin_allowed(origin, ws.headers, settings.cors_origins):
+            # cross-site WebSocket hijacking: a foreign page must not read the live stream
+            log.warning("rejected /ws handshake from origin %r", origin)
+            await ws.close(code=1008)
+            return
         await ws.accept()
         q = st.manager.subscribe()
         try:

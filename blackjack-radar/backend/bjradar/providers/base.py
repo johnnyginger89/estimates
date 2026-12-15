@@ -24,7 +24,7 @@ Stream contract
 from __future__ import annotations
 
 import abc
-import re
+import unicodedata
 from typing import AsyncIterator, Literal, Optional, Union
 
 from pydantic import BaseModel, Field
@@ -81,17 +81,32 @@ class TableDescriptor(BaseModel):
 
 StreamItem = Union[TableEvent, TableDescriptor]
 
-_NON_ALNUM = re.compile(r"[^a-z0-9]+")
-
-
 def canonical_physical_key(key: str) -> str:
     """Canonical form of a physical table key used for de-duplication.
 
     Case, punctuation and whitespace differences are ignored:
     ``"Studio Riga / Blackjack 7"`` and ``"studio-riga blackjack 7 "`` map to
     ``"studio-riga-blackjack-7"``.
+
+    Unicode letters, combining marks and digits are kept (after NFKC
+    normalisation and case folding), so ``"Mesa Ñ"`` and ``"Mesa Ü"`` - or two
+    Cyrillic / CJK table names - never collapse into the same key. A key with no
+    letter or digit at all is returned unchanged (never as ``""``), so two
+    different punctuation-only keys cannot be merged either.
     """
-    return _NON_ALNUM.sub("-", key.strip().lower()).strip("-")
+    norm = unicodedata.normalize("NFKC", key).casefold()
+    out: list[str] = []
+    sep = False
+    for ch in norm:
+        if unicodedata.category(ch)[0] in "LMN":  # letters, marks, numbers
+            if sep and out:
+                out.append("-")
+            out.append(ch)
+            sep = False
+        else:
+            sep = True
+    canonical = "".join(out)
+    return canonical if canonical else key
 
 
 class ProviderAdapter(abc.ABC):

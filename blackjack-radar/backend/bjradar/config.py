@@ -50,7 +50,8 @@ def _split_list(v: Any) -> Any:
 class Settings(BaseSettings):
     """Runtime configuration of the backend."""
 
-    model_config = SettingsConfigDict(env_prefix="BJR_", extra="ignore", validate_default=True)
+    # non-finite numbers (``inf``/``nan``) would silently disable guards such as the staleness check
+    model_config = SettingsConfigDict(env_prefix="BJR_", extra="ignore", validate_default=True, allow_inf_nan=False)
 
     # ------------------------------------------------------------------ storage
     data_dir: Path = Field(default_factory=default_data_dir)
@@ -62,7 +63,7 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------ monitor
     worker_limit: int = Field(64, ge=1, le=10_000)
-    stale_after_s: float = Field(30.0, gt=0)
+    stale_after_s: float = Field(30.0, gt=0, le=3600)
     broadcast_hz: float = Field(4.0, gt=0, le=4.0)
     system_broadcast_s: float = Field(2.0, gt=0)
     reconnect_base_s: float = Field(1.0, gt=0)
@@ -109,8 +110,10 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ server
     host: str = "127.0.0.1"
     port: int = Field(8000, ge=1, le=65535)
+    #: browser origins allowed besides the server's own host: CORS *and* the CSRF guard for
+    #: state-changing requests / the ``/ws`` handshake (Vite dev server 5173, ``vite preview`` 4173)
     cors_origins: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173", "http://127.0.0.1:4173"]
     )
     frontend_dist: Optional[Path] = None
     sim_run_workers: int = Field(1, ge=1, le=8)

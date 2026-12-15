@@ -117,11 +117,17 @@ function ProgressBar({ run }: { run: SimRun }) {
   );
 }
 
-function SimResults({ r }: { r: SimResult }) {
-  const curve = useMemo(
-    () => r.bankroll_curve.map((v, i) => ({ round: r.bankroll_curve_rounds?.[i] ?? i, bankroll: v })),
-    [r],
-  );
+/**
+ * The backend's `bankroll_curve` is cumulative NET units starting at 0 (not a
+ * bankroll), so the break-even reference line is 0.
+ */
+export function netResultChart(r: Pick<SimResult, "bankroll_curve" | "bankroll_curve_rounds">): { data: { round: number; net: number }[]; zeroLine: number } {
+  return { data: r.bankroll_curve.map((v, i) => ({ round: r.bankroll_curve_rounds?.[i] ?? i, net: v })), zeroLine: 0 };
+}
+
+export function SimResults({ r }: { r: SimResult }) {
+  const chart = useMemo(() => netResultChart(r), [r]);
+  const curve = chart.data;
   const tcRows = [...r.by_true_count].sort((a, b) => a.tc - b.tc);
   return (
     <div className="flex flex-col gap-3">
@@ -146,15 +152,15 @@ function SimResults({ r }: { r: SimResult }) {
         <StatTile label="Insurance taken" value={fmtInt(r.insurance_taken)} />
       </div>
       <div className="grid grid-cols-1 xl:grid-cols-[1.3fr_1fr] gap-3">
-        <Panel title="Bankroll curve (units, simulated)">
+        <Panel title="Net result (units, simulated)">
           {curve.length > 1 ? (
             <SeriesChart
               data={curve}
               xKey="round"
-              series={[{ key: "bankroll", name: "Bankroll", color: COLORS.accent }]}
+              series={[{ key: "net", name: "Net", color: COLORS.accent }]}
               xFormat={(v) => fmtCompact(v)}
               yFormat={(v) => fmtCompact(v)}
-              zeroLine={r.bankroll_units}
+              zeroLine={chart.zeroLine}
               height={300}
             />
           ) : (
@@ -286,7 +292,9 @@ export function Simulator() {
   const resultsRef = useRef<HTMLDivElement>(null);
 
   const set = <K extends keyof SimConfig>(k: K, v: SimConfig[K]) => setCfg({ ...cfg, [k]: v });
-  const errors = validateSim(cfg);
+  // rows being edited in the ramp editor that are not applied yet (duplicate true counts)
+  const [rampErrors, setRampErrors] = useState<string[]>([]);
+  const errors = [...validateSim(cfg), ...rampErrors];
   const pens = parsePenetrations(penText);
   const running = (r: SimRun | null) => r !== null && (r.status === "queued" || r.status === "running");
 
@@ -395,7 +403,7 @@ export function Simulator() {
               <NumberInput id="sim-ins" value={cfg.insurance_at_tc} step={0.5} onChange={(v) => set("insurance_at_tc", v)} />
             </Field>
           </div>
-          <RampEditor value={cfg.bet_ramp} onChange={(r) => set("bet_ramp", r)} maxUnits={cfg.max_units} idPrefix="sim-ramp" />
+          <RampEditor value={cfg.bet_ramp} onChange={(r) => set("bet_ramp", r)} maxUnits={cfg.max_units} idPrefix="sim-ramp" onErrorsChange={setRampErrors} />
         </Panel>
       </div>
 

@@ -135,7 +135,7 @@ def test_alert_config_and_test_alert_over_websocket(client):
         snap = ws.receive_json()
         assert snap["type"] == "snapshot" and len(snap["tables"]) in (12, 13)
         assert ws.receive_json()["type"] == "system"
-        alert = client.post("/api/alerts/test").json()
+        alert = client.post("/api/alerts/test", json={}).json()
         assert ALERT_KEYS <= set(alert) and alert["kind"] == "test" and alert["delivery"] == {"browser": True}
         seen = set()
         got_alert = None
@@ -166,7 +166,7 @@ def test_telegram_channel_through_api(tmp_path):
         cfg = c.get("/api/alerts/config").json()
         assert cfg["channel_status"]["telegram"] == "ready"
         c.put("/api/alerts/config", json={"channels": {"browser": True, "desktop": False, "telegram": True}})
-        a = c.post("/api/alerts/test").json()
+        a = c.post("/api/alerts/test", json={}).json()
         assert a["delivery"] == {"browser": True, "telegram": True}
         assert sent and sent[0]["chat_id"] == "1234"
         for path in ("/api/alerts/config", "/api/system", "/api/providers", "/api/settings", "/api/health"):
@@ -206,7 +206,7 @@ def test_paper_endpoints(client):
     s = client.post("/api/paper/enable", json={"enabled": True}).json()
     assert s["enabled"] is True
     assert isinstance(client.get("/api/paper/bets?limit=10").json(), list)
-    s = client.post("/api/paper/reset").json()
+    s = client.post("/api/paper/reset", json={}).json()
     assert s["bets"] == 0
     assert client.post("/api/paper/enable", json={}).status_code == 422
 

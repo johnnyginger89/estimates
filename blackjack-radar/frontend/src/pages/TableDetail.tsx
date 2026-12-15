@@ -18,6 +18,7 @@ import {
   Panel,
   PenetrationBar,
   RangeBar,
+  ReplayBadge,
   SimBadge,
   cx,
 } from "../components/ui";
@@ -28,6 +29,8 @@ import { useNow } from "../hooks/useNow";
 import { fmtAge, fmtDateTime, fmtMoney, fmtNum, fmtPct, fmtPctValue, fmtSigned, fmtSignedPct, fmtTime, payoutLabel, titleCase } from "../lib/format";
 import { rowAge } from "../lib/tableQuery";
 import { COLORS, CONDITION_COLOR, signedColor, tcColor } from "../lib/theme";
+import { NO_REC_STALE, effectiveRow, isTransportDown, DEFAULT_STALE_AFTER_S, type EffectiveRow } from "../lib/effective";
+import { isReplayRow } from "../lib/dataSource";
 
 // ------------------------------------------------------------------ live count
 function BigNumber({ label, value, color, sub, flashValue }: { label: string; value: string; color?: string; sub?: string; flashValue?: number | null }) {
@@ -46,6 +49,7 @@ function CountPanel({ t, age }: { t: TableRow; age: number | null }) {
   const c = t.count;
   const usable = c.status !== "unsupported";
   const valid = c.status === "valid";
+  const grey = t.condition === "grey";
   return (
     <Panel title="Live count" right={<CountStatusChip status={c.status} issues={c.issue_text} />}>
       <div className="grid grid-cols-3 gap-3">
@@ -54,7 +58,7 @@ function CountPanel({ t, age }: { t: TableRow; age: number | null }) {
           label="True"
           value={usable && c.true_count !== null ? fmtSigned(c.true_count, 1) : "—"}
           flashValue={c.true_count}
-          color={valid ? tcColor(c.true_count) : COLORS.fgMute}
+          color={valid && !grey ? tcColor(c.true_count) : COLORS.fgMute}
           sub={c.true_count_std !== null ? `raw ${fmtSigned(c.true_count_raw, 2)} ± ${fmtNum(c.true_count_std, 2)}` : undefined}
         />
         <BigNumber label="Decks left" value={fmtNum(c.decks_remaining, 2)} sub={c.decks_estimate_reliable ? `${c.cards_remaining} cards` : "estimate unreliable"} />
@@ -103,7 +107,7 @@ function AdvantagePanel({ t, curve }: { t: TableRow; curve: TableDetailT["advant
             <BigNumber label="Mean" value={fmtSignedPct(a.mean, 2)} color={t.condition === "grey" ? COLORS.fgMute : signedColor(a.mean)} flashValue={+a.mean.toFixed(4)} />
             <div className="flex flex-col items-end gap-1">
               <span className="label">95% range</span>
-              <RangeBar mean={a.mean} lo={a.lo} hi={a.hi} width={200} height={10} span={Math.max(0.02, Math.abs(a.lo) * 1.2, Math.abs(a.hi) * 1.2)} />
+              <RangeBar mean={a.mean} lo={a.lo} hi={a.hi} width={200} height={10} span={Math.max(0.02, Math.abs(a.lo) * 1.2, Math.abs(a.hi) * 1.2)} muted={t.condition === "grey"} />
               <span className="num text-[11px] text-fg-dim">
                 {fmtSignedPct(a.lo, 2)} … {fmtSignedPct(a.hi, 2)}
               </span>
@@ -137,20 +141,22 @@ function AdvantagePanel({ t, curve }: { t: TableRow; curve: TableDetailT["advant
   );
 }
 
-function WagerPanel({ t }: { t: TableRow }) {
+function WagerPanel({ t }: { t: EffectiveRow }) {
   const w = t.wager;
+  // only a non-grey row can carry a wager; a client-blocked (stale / offline) row never shows amounts
+  const rec = !!w && w.amount > 0 && t.condition !== "grey";
   return (
     <Panel title="Modelled wager" right={<span className="chip border-cond-yellow/50 text-cond-yellow bg-cond-yellow/10">hypothetical</span>}>
       {w ? (
         <div className="flex flex-col gap-2">
           <BigNumber
             label={`${w.model} model`}
-            value={w.amount > 0 ? fmtMoney(w.amount, t.currency) : "No recommendation"}
-            color={w.amount > 0 ? COLORS.green : COLORS.fgMute}
-            sub={w.amount > 0 ? `${fmtNum(w.units, 1)} units` : undefined}
-            flashValue={w.amount}
+            value={rec ? fmtMoney(w.amount, t.currency) : t.client_block ? NO_REC_STALE : "No recommendation"}
+            color={rec ? COLORS.green : COLORS.fgMute}
+            sub={rec ? `${fmtNum(w.units, 1)} units` : undefined}
+            flashValue={rec ? w.amount : 0}
           />
-          <KV k="Kelly-optimal" v={fmtMoney(w.kelly_optimal, t.currency)} />
+          <KV k="Kelly-optimal" v={t.condition === "grey" ? "—" : fmtMoney(w.kelly_optimal, t.currency)} />
           <KV k="Risk of ruin" v={w.risk_of_ruin !== undefined && w.risk_of_ruin !== null ? fmtPct(w.risk_of_ruin, 2) : "—"} />
           <KV k="Table limits" v={`${fmtMoney(t.min_bet, t.currency)} – ${fmtMoney(t.max_bet, t.currency)}`} />
           {w.blocked_reasons.length ? (
@@ -408,11 +414,20 @@ export function TableDetail() {
   const detail = useApi((s) => api.table(id, s), [id], 3000);
   const liveRow = useLiveSelector((s) => s.tables[id]);
   const receivedAt = useLiveSelector((s) => s.receivedAt[id]);
+  const liveDown = useLiveSelector(isTransportDown);
+  const staleAfterS = useLiveSelector((s) => s.staleAfterS) ?? DEFAULT_STALE_AFTER_S;
   const now = useNow(1000);
 
-  // the live WS row is fresher than the polled detail for the TableRow fields
-  const t: TableDetailT | null = detail.data ? (liveRow ? { ...detail.data, ...liveRow } : detail.data) : null;
-  const age = t ? rowAge(t, liveRow ? receivedAt : (detail.updatedAt ?? undefined), now) : null;
+  // the live WS row is normally fresher than the polled detail for the TableRow fields;
+  // when the live transport is down it is frozen, so only use it while it is not older
+  const detailAge = detail.data ? rowAge(detail.data, detail.updatedAt ?? undefined, now) : null;
+  const liveAge = liveRow ? rowAge(liveRow, receivedAt, now) : null;
+  const preferLive = !!liveRow && (detailAge === null || liveAge === null || liveAge <= detailAge || !liveDown);
+  const merged: TableDetailT | null = detail.data ? (preferLive ? { ...detail.data, ...liveRow } : detail.data) : null;
+  const age = merged ? (preferLive ? liveAge : detailAge) : null;
+  // client-side guard: offline (live transport down AND the detail refresh failing) or age > stale_after_s
+  // -> grey, no wager amounts
+  const t = merged ? effectiveRow(merged, age, { staleAfterS, offline: liveDown && detail.error !== null }) : null;
 
   if (!t) {
     return (
@@ -435,6 +450,7 @@ export function TableDetail() {
         <div className="flex items-center gap-2 min-w-0">
           <h1 className="text-[17px] font-semibold truncate">{t.table_name}</h1>
           {t.is_simulated ? <SimBadge /> : null}
+          {isReplayRow(t) ? <ReplayBadge /> : null}
         </div>
         <span className="font-mono text-[12px] text-fg-dim">{t.rules_label}</span>
         <span className="text-fg-dim text-[12px]">

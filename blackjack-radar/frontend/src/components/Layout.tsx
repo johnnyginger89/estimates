@@ -7,6 +7,8 @@ import { useLive, useLiveStore } from "../hooks/live";
 import { useNow } from "../hooks/useNow";
 import { fmtAge, fmtNum } from "../lib/format";
 import { COLORS } from "../lib/theme";
+import { isTransportDown } from "../lib/effective";
+import { isReplayRow } from "../lib/dataSource";
 import { cx } from "./ui";
 
 const NAV: { to: string; label: string; end?: boolean }[] = [
@@ -19,29 +21,46 @@ const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/settings", label: "Settings" },
 ];
 
-/** Effective data mode: the backend's view, upgraded to simulated/mixed whenever a table row says so. */
-export function effectiveDataMode(live: Pick<LiveState, "tables" | "health">): { mode: DataMode; simulated: number; total: number } {
+const KNOWN_MODES: readonly string[] = ["simulated", "live", "mixed", "replay", "none"];
+
+/**
+ * Effective data mode: the backend's view, downgraded to simulated / mixed /
+ * replay whenever a table row says so. "live" is only shown when every row is a
+ * non-simulated, non-replay source AND the backend does not report a non-live
+ * mode; an unknown backend value is never treated as live.
+ */
+export function effectiveDataMode(live: Pick<LiveState, "tables" | "health">): { mode: DataMode; simulated: number; replay: number; total: number } {
   const rows = Object.values(live.tables);
   const simulated = rows.filter((r) => r.is_simulated).length;
+  const replay = rows.filter((r) => !r.is_simulated && isReplayRow(r)).length;
   const total = rows.length;
-  let mode: DataMode = live.health?.data_mode ?? "none";
+  const backend = live.health?.data_mode ?? "none";
+  // unknown backend values (a newer backend) are non-live: show them as mixed
+  let mode: DataMode = KNOWN_MODES.includes(backend) ? (backend as DataMode) : "mixed";
   if (total > 0) {
     if (simulated === total) mode = "simulated";
     else if (simulated > 0) mode = "mixed";
+    else if (replay > 0) mode = replay === total ? "replay" : "mixed";
     else if (mode === "none" || mode === "simulated") mode = "live";
+    // backend "live" stays live; backend "mixed" / "replay" / unknown stay non-live
   }
-  return { mode, simulated, total };
+  return { mode, simulated, replay, total };
 }
 
-function DataModeBadge({ mode }: { mode: DataMode }) {
+function DataModeBadge({ mode, simulated, replay }: { mode: DataMode; simulated: number; replay: number }) {
   const map: Record<DataMode, { label: string; color: string; tip: string }> = {
     simulated: { label: "SIMULATED", color: COLORS.sim, tip: "All monitored tables are synthetic simulations." },
-    mixed: { label: "MIXED · SIMULATED", color: COLORS.sim, tip: "Some monitored tables are synthetic simulations." },
+    mixed: {
+      label: simulated > 0 && replay === 0 ? "MIXED · SIMULATED" : "MIXED · NOT LIVE",
+      color: COLORS.sim,
+      tip: "Some monitored tables are simulations or replays of recorded sessions — not live data.",
+    },
+    replay: { label: "REPLAY", color: COLORS.sim, tip: "All monitored tables replay recorded sessions — not live data." },
     live: { label: "LIVE FEED", color: COLORS.green, tip: "Data from authorised live sources." },
     none: { label: "NO DATA", color: COLORS.grey, tip: "No tables are being monitored." },
   };
-  const m = map[mode];
-  const sim = mode === "simulated" || mode === "mixed";
+  const m = map[mode] ?? map.mixed;
+  const sim = mode !== "live" && mode !== "none";
   return (
     <span
       className={cx("tip inline-flex items-center h-6 px-2.5 rounded-[2px] font-mono text-[11px] font-bold tracking-[0.12em] border", sim && "sim-banner")}
@@ -60,23 +79,17 @@ function WsIndicator() {
   const store = useLiveStore();
   const now = useNow(1000);
   const { wsStatus, transport, nextRetryAt, reconnectAttempt, error } = live;
-  const color =
-    wsStatus === "open" ? COLORS.green : wsStatus === "connecting" ? COLORS.accent : transport === "polling" ? COLORS.yellow : COLORS.red;
-  const label =
-    wsStatus === "open"
-      ? "LIVE"
-      : wsStatus === "connecting"
-        ? "CONNECTING"
-        : transport === "polling"
-          ? "POLLING"
-          : "OFFLINE";
+  // polling only counts as a working transport while the polls succeed
+  const down = isTransportDown(live);
+  const color = wsStatus === "open" ? COLORS.green : wsStatus === "connecting" ? COLORS.accent : !down ? COLORS.yellow : COLORS.red;
+  const label = wsStatus === "open" ? "LIVE" : wsStatus === "connecting" ? "CONNECTING" : !down ? "POLLING" : "OFFLINE";
   const retryIn = nextRetryAt ? Math.max(0, (nextRetryAt - now) / 1000) : null;
   const tip =
     wsStatus === "open"
       ? "WebSocket connected — streaming table updates."
       : `WebSocket ${wsStatus}${reconnectAttempt ? ` (attempt ${reconnectAttempt})` : ""}.${
           retryIn !== null ? ` Retry in ${retryIn.toFixed(0)}s.` : ""
-        }${transport === "polling" ? " Falling back to REST polling every 3 s." : ""}${error ? `\nLast error: ${error}` : ""}\nClick to reconnect now.`;
+        }${transport === "polling" ? (down ? " REST polling is failing — no recommendations." : " Falling back to REST polling every 3 s.") : ""}${error ? `\nLast error: ${error}` : ""}\nClick to reconnect now.`;
   return (
     <button
       type="button"
@@ -145,6 +158,19 @@ export function SimulatedBanner({ simulated, total }: { simulated: number; total
   );
 }
 
+export function ReplayBanner({ replay, total }: { replay: number; total: number }) {
+  if (replay === 0) return null;
+  return (
+    <div className="sim-banner border-y border-sim/60 text-[11.5px] font-mono tracking-wide text-purple-100 px-4 h-6 flex items-center gap-3" role="status">
+      <span className="font-bold tracking-[0.18em]">REPLAY DATA</span>
+      <span className="text-purple-200/90">
+        {replay === total ? "All" : `${replay} of ${total}`} monitored table{total === 1 ? "" : "s"} {replay === 1 && replay !== total ? "replays" : "replay"} a recorded
+        session — not live play.
+      </span>
+    </div>
+  );
+}
+
 export function Layout({ children }: { children: ReactNode }) {
   const live = useLive();
   const dm = useMemo(() => effectiveDataMode(live), [live]);
@@ -182,13 +208,14 @@ export function Layout({ children }: { children: ReactNode }) {
             ))}
           </nav>
           <div className="flex-1" />
-          <DataModeBadge mode={dm.mode} />
+          <DataModeBadge mode={dm.mode} simulated={dm.simulated} replay={dm.replay} />
           <WsIndicator />
           <SystemHealth system={live.system} systemAt={live.systemAt} />
           {uptime !== undefined ? <span className="hidden 2xl:inline text-fg-mute font-mono text-[10.5px]" title="Backend uptime">UP {fmtAge(uptime)}</span> : null}
           <Clock />
         </div>
         <SimulatedBanner simulated={dm.simulated} total={dm.total} />
+        <ReplayBanner replay={dm.replay} total={dm.total} />
       </header>
       <main className="flex-1 min-h-0 px-4 py-3">{children}</main>
       <Footer />

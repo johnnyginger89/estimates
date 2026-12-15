@@ -31,7 +31,12 @@ maximum, ``spread * base_unit``, the bankroll, the loss remaining before a
 session/daily stop, the risk-of-ruin cap; the result is rounded *down* to a
 multiple of the table minimum (or to cents when there is no table minimum).
 The suggestion never depends on previous results other than through the loss
-stops (no progression, no loss chasing).
+stops and the bankroll passed in (the caller may pass the *current* paper
+bankroll, which can only lower sizing after losses): no progression, no loss
+chasing.
+
+``kelly_optimal`` is ``0`` whenever the recommendation is blocked: no stake
+figure is shown for a table without a recommendation.
 """
 
 from __future__ import annotations
@@ -145,8 +150,13 @@ def suggest_wager(
     table_max: Optional[float],
     session_pnl: float = 0.0,
     daily_pnl: float = 0.0,
+    bankroll: Optional[float] = None,
 ) -> WagerSuggestion:
-    """Suggest a hypothetical wager for the next round (see module docstring)."""
+    """Suggest a hypothetical wager for the next round (see module docstring).
+
+    ``bankroll`` overrides ``cfg.bankroll`` (``None`` -> ``cfg.bankroll``); it is
+    used for the exhausted gate, the bankroll cap, Kelly and risk of ruin.
+    """
     blocked: list[str] = []
     notes: list[str] = []
     # Every numeric input must be a finite number: NaN compares False with everything and
@@ -158,6 +168,7 @@ def suggest_wager(
         "table maximum": table_max if table_max is not None else 0.0,
         "session P&L": session_pnl,
         "daily P&L": daily_pnl,
+        "bankroll": cfg.bankroll if bankroll is None else bankroll,
         "advantage estimate": estimate.mean,
         "advantage lower bound": estimate.lo,
     }
@@ -171,9 +182,10 @@ def suggest_wager(
             kelly_optimal=0.0,
             notes=notes,
         )
+    bank = float(cfg.bankroll if bankroll is None else bankroll)
     adv = float(estimate.mean)
     var = cfg.variance_per_round
-    kelly_opt = cfg.bankroll * adv / var if adv > 0 and cfg.bankroll > 0 else 0.0
+    kelly_opt = bank * adv / var if adv > 0 and bank > 0 else 0.0
     table_min = max(float(table_min or 0.0), 0.0)
     tmax = float(table_max) if table_max is not None and table_max > 0 else math.inf
 
@@ -197,7 +209,7 @@ def suggest_wager(
         blocked.append(f"Session loss stop reached ({_money(session_pnl)} <= -{_money(cfg.max_session_loss)})")
     if cfg.max_daily_loss is not None and daily_pnl <= -cfg.max_daily_loss:
         blocked.append(f"Daily loss stop reached ({_money(daily_pnl)} <= -{_money(cfg.max_daily_loss)})")
-    if cfg.bankroll <= 0:
+    if bank <= 0:
         blocked.append("Bankroll exhausted")
     if tmax < table_min:
         blocked.append("Invalid table limits (maximum below minimum)")
@@ -219,7 +231,7 @@ def suggest_wager(
 
     if blocked:
         return WagerSuggestion(
-            amount=0.0, units=0.0, model=cfg.model, blocked_reasons=blocked, kelly_optimal=kelly_opt, notes=notes
+            amount=0.0, units=0.0, model=cfg.model, blocked_reasons=blocked, kelly_optimal=0.0, notes=notes
         )
 
     # ---------------------------------------------------------------- limits (only reduce)
@@ -227,7 +239,7 @@ def suggest_wager(
         (cfg.max_wager, "maximum wager"),
         (tmax, "table maximum"),
         (cfg.spread * cfg.base_unit, f"spread limit ({cfg.spread:g} units)"),
-        (cfg.bankroll, "bankroll"),
+        (bank, "bankroll"),
     ]
     if cfg.max_session_loss is not None:
         caps.append((cfg.max_session_loss + session_pnl, "remaining session loss allowance"))
@@ -239,9 +251,9 @@ def suggest_wager(
             amount = cap
             notes.append(f"Capped by {name} ({_money(cap)})")
 
-    ror = risk_of_ruin(adv * amount, math.sqrt(var) * amount, cfg.bankroll)
+    ror = risk_of_ruin(adv * amount, math.sqrt(var) * amount, bank)
     if ror > cfg.max_risk_of_ruin:
-        cap = 2.0 * adv * cfg.bankroll / (var * -math.log(cfg.max_risk_of_ruin))
+        cap = 2.0 * adv * bank / (var * -math.log(cfg.max_risk_of_ruin))
         if cap < amount:
             notes.append(f"Reduced from {_money(amount)} to keep risk of ruin <= {cfg.max_risk_of_ruin:.1%} (was {ror:.1%})")
             amount = cap
@@ -257,9 +269,9 @@ def suggest_wager(
             else "Suggested wager rounds to zero"
         )
         return WagerSuggestion(
-            amount=0.0, units=0.0, model=cfg.model, blocked_reasons=blocked, kelly_optimal=kelly_opt, notes=notes
+            amount=0.0, units=0.0, model=cfg.model, blocked_reasons=blocked, kelly_optimal=0.0, notes=notes
         )
-    final_ror = risk_of_ruin(adv * amount, math.sqrt(var) * amount, cfg.bankroll)
+    final_ror = risk_of_ruin(adv * amount, math.sqrt(var) * amount, bank)
     notes.append(f"Hypothetical only: modelled edge {adv * 100:+.2f}%, risk of ruin at this bet {final_ror:.2%}")
     return WagerSuggestion(
         amount=amount,

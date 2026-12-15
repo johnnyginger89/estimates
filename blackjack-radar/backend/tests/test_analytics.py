@@ -42,7 +42,9 @@ def history(n: int, *, pos_every: int = 5, t0: float = 1000.0, dt: float = 30.0,
 
 def test_worth_studying_with_enough_good_data():
     hist = history(400) + [{"kind": "new_shoe", "ts": 1000.0 + 15 * i} for i in range(5)]
-    r = table_analytics(META, shoes(5), hist, {"counted": 5000, "missed": 5, "flagged": 10}, rules=RULES)
+    # a positive verdict needs confirmed rules and a known (shoe) shuffle method
+    confirmed = RULES.model_copy(update={"rules_confirmed": True, "shuffle_method": ShuffleMethod.SHOE})
+    r = table_analytics(META, shoes(5), hist, {"counted": 5000, "missed": 5, "flagged": 10}, rules=confirmed)
     assert r["verdict"] == "worth_studying", r["verdict_reasons"]
     assert r["valid_rounds"] == 400 and r["rounds_observed"] == 400
     assert r["freq_tc_positive"] == pytest.approx(0.2) and r["freq_positive_advantage"] == pytest.approx(0.2)

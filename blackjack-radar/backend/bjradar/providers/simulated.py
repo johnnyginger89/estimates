@@ -241,9 +241,23 @@ class _GameRunner:
             self.task = asyncio.get_running_loop().create_task(self._run(), name=f"sim-game-{self.spec.game_id}")
 
     def unsubscribe(self, table_id: str) -> None:
-        self.subs.pop(table_id, None)
+        q = self.subs.pop(table_id, None)
+        if q is not None:
+            # the runner may be blocked on ``put`` into this (full) queue: drain it so that
+            # put completes and the game keeps running for the remaining subscribers
+            while True:
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
         if not self.subs:
             self.has_subs.clear()
+
+    async def _deliver(self, tid: str, q: asyncio.Queue, item) -> None:
+        """Put ``item`` into a subscriber queue unless that subscriber has left."""
+        if self.subs.get(tid) is not q:
+            return  # unsubscribed since the snapshot was taken: never block on an orphan queue
+        await q.put(item)
 
     async def _run(self) -> None:
         n = 0
@@ -264,7 +278,7 @@ class _GameRunner:
                 ev.ts = time.time()
                 self.events_emitted += 1
                 for tid, q in list(self.subs.items()):
-                    await q.put(ev.model_copy(update={"table_id": tid}))
+                    await self._deliver(tid, q, ev.model_copy(update={"table_id": tid}))
                 if isinstance(ev, RoundEnded) and self.p_disconnect > 0 and self.rng.random() < self.p_disconnect:
                     await self._outage()
         except asyncio.CancelledError:
@@ -273,14 +287,18 @@ class _GameRunner:
             log.exception("simulated game %s crashed", self.spec.game_id)
             self.error = f"{type(exc).__name__}: {exc}"
             for q in list(self.subs.values()):
-                q.put_nowait(_DISCONNECT)
+                try:
+                    q.put_nowait(_DISCONNECT)
+                except asyncio.QueueFull:
+                    q.get_nowait()  # make room: the disconnect must reach the subscriber
+                    q.put_nowait(_DISCONNECT)
 
     async def _outage(self) -> None:
         """Drop every subscriber; the game keeps dealing 1-2 rounds while nobody is connected."""
         duration = 0.0 if self.max_speed else self.rng.uniform(2.0, 8.0) / self.speed
         self.outage_until = time.time() + duration
-        for q in list(self.subs.values()):
-            await q.put(_DISCONNECT)
+        for tid, q in list(self.subs.items()):
+            await self._deliver(tid, q, _DISCONNECT)
         for _ in range(self.rng.randint(1, 2)):
             self.seq += self.game.skip_round()
 

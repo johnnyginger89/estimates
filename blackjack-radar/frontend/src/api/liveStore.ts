@@ -31,6 +31,10 @@ export interface LiveState {
   error: string | null;
   /** true once tables were received at least once (WS snapshot or poll) */
   loaded: boolean;
+  /** true while the most recent REST poll of /api/tables failed (cleared by a successful poll or an open socket) */
+  pollFailed: boolean;
+  /** backend `stale_after_s` (GET /api/settings); null until known */
+  staleAfterS: number | null;
 }
 
 export const MAX_ALERTS = 500;
@@ -50,6 +54,8 @@ export function initialLiveState(): LiveState {
     nextRetryAt: null,
     error: null,
     loaded: false,
+    pollFailed: false,
+    staleAfterS: null,
   };
 }
 
@@ -157,6 +163,8 @@ export interface LiveStoreDeps {
   fetchSystem: () => Promise<SystemStats>;
   fetchHealth: () => Promise<Health>;
   fetchAlerts: () => Promise<Alert[]>;
+  /** optional: GET /api/settings, used for the client-side staleness threshold (`stale_after_s`) */
+  fetchSettings?: () => Promise<{ stale_after_s?: unknown }>;
   now?: () => number;
   random?: () => number;
   /** polling interval for /api/tables while the socket is down */
@@ -183,7 +191,7 @@ export class LiveStore {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private emitTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
-  private readonly deps: Required<LiveStoreDeps>;
+  private readonly deps: Required<Omit<LiveStoreDeps, "fetchSettings">> & Pick<LiveStoreDeps, "fetchSettings">;
 
   constructor(deps: LiveStoreDeps) {
     this.deps = {
@@ -295,6 +303,7 @@ export class LiveStore {
         reconnectAttempt: 0,
         nextRetryAt: null,
         error: null,
+        pollFailed: false,
         lastMessageAt: this.deps.now(),
       });
     };
@@ -383,15 +392,25 @@ export class LiveStore {
       const rows = await this.deps.fetchTables();
       if (this.state.wsStatus === "open") return; // socket recovered meanwhile; it is authoritative
       const next = applyMessage(this.state, { type: "snapshot", tables: rows }, this.deps.now());
-      this.set({ ...next, transport: "polling", error: null });
+      this.set({ ...next, transport: "polling", error: null, pollFailed: false });
     } catch (err) {
-      this.set({ ...this.state, error: err instanceof Error ? err.message : String(err) });
+      if (this.state.wsStatus === "open") return;
+      this.set({ ...this.state, error: err instanceof Error ? err.message : String(err), pollFailed: true });
     }
   }
 
   async refreshSystem(): Promise<void> {
-    const [sys, health] = await Promise.allSettled([this.deps.fetchSystem(), this.deps.fetchHealth()]);
+    const fetchSettings = this.deps.fetchSettings;
+    const [sys, health, settings] = await Promise.allSettled([
+      this.deps.fetchSystem(),
+      this.deps.fetchHealth(),
+      fetchSettings ? fetchSettings() : Promise.reject(new Error("no settings source")),
+    ]);
     let next = this.state;
+    if (settings.status === "fulfilled") {
+      const v = settings.value?.stale_after_s;
+      if (typeof v === "number" && Number.isFinite(v) && v > 0 && v !== next.staleAfterS) next = { ...next, staleAfterS: v };
+    }
     const now = this.deps.now();
     // The WebSocket pushes `system` every 2 s; only use the REST value when it is older than that.
     if (sys.status === "fulfilled" && (next.systemAt === null || now - next.systemAt > 4_000)) {

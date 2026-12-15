@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import threading
 import time
@@ -56,6 +57,18 @@ class LatencyStats:
 
     def __len__(self) -> int:
         return len(self._d)
+
+    def recent_median(self, n: int = 9) -> Optional[float]:
+        """Median of the last ``n`` samples (``None`` without samples).
+
+        Robust against a single outlier (e.g. one event with a skewed source clock).
+        """
+        if not self._d:
+            return None
+        k = max(1, int(n))
+        v = sorted(itertools.islice(reversed(self._d), k))
+        m = len(v)
+        return v[m // 2] if m % 2 else (v[m // 2 - 1] + v[m // 2]) / 2.0
 
     def summary(self) -> dict:
         if not self._d:

@@ -46,20 +46,20 @@ def engine(clock=None, **cfg) -> AlertEngine:
 def test_true_count_alert_fires_once_per_crossing():
     clk = Clock()
     e = engine(clk, cooldown_s=0)
-    assert e.evaluate_row(row(1.0, condition="yellow")) == []
-    fired = e.evaluate_row(row(2.4, 0.004, condition="yellow"))
+    assert e.evaluate_row(row(1.0, 0.004, condition="green")) == []
+    fired = e.evaluate_row(row(2.4, 0.004, condition="green"))
     assert [a["kind"] for a in fired] == ["true_count"]
     a = fired[0]
     assert a["table_id"] == "t1" and a["is_simulated"] is True and a["url"] == "https://casino.invalid/t1"
     assert "+2.4" in a["message"] and a["severity"] == "opportunity"
     # still above the threshold: no repeat
-    assert e.evaluate_row(row(3.0, 0.004, condition="yellow")) == []
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")) == []
     # dips only slightly below (inside the re-arm band): no re-arm
-    e.evaluate_row(row(1.8, condition="yellow"))
-    assert e.evaluate_row(row(2.2, condition="yellow")) == []
+    e.evaluate_row(row(1.8, 0.004, condition="green"))
+    assert e.evaluate_row(row(2.2, 0.004, condition="green")) == []
     # falls below threshold - rearm: re-armed, next crossing fires again
-    e.evaluate_row(row(1.2, condition="yellow"))
-    assert [a["kind"] for a in e.evaluate_row(row(2.1, condition="yellow"))] == ["true_count"]
+    e.evaluate_row(row(1.2, 0.004, condition="green"))
+    assert [a["kind"] for a in e.evaluate_row(row(2.1, 0.004, condition="green"))] == ["true_count"]
 
 
 def test_advantage_alert_requires_green():
@@ -80,40 +80,40 @@ def test_grey_rows_never_alert():
     assert e.evaluate_row(row(5.0, 0.03, condition="grey", stale=True)) == []
     assert e.evaluate_row(row(5.0, 0.03, condition="grey", connection="disconnected")) == []
     # grey does not consume the crossing either: the first non-grey row above threshold fires
-    assert [a["kind"] for a in e.evaluate_row(row(5.0, 0.0, condition="yellow"))] == ["true_count"]
+    assert [a["kind"] for a in e.evaluate_row(row(5.0, 0.004, condition="green"))] == ["true_count"]
 
 
 def test_cooldown_per_table_and_kind():
     clk = Clock()
     e = engine(clk, cooldown_s=300)
-    assert e.evaluate_row(row(3.0, condition="yellow"))
-    e.evaluate_row(row(0.0, condition="yellow"))  # re-arm
-    assert e.evaluate_row(row(3.0, condition="yellow")) == [], "within cooldown"
+    assert e.evaluate_row(row(3.0, 0.004, condition="green"))
+    e.evaluate_row(row(0.0, 0.004, condition="green"))  # re-arm
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")) == [], "within cooldown"
     assert e.suppressed == 1
-    assert e.evaluate_row(row(3.0, condition="yellow", table="t2")), "other tables are independent"
+    assert e.evaluate_row(row(3.0, 0.004, condition="green", table="t2")), "other tables are independent"
     clk.t += 301
-    e.evaluate_row(row(0.0, condition="yellow"))
-    assert e.evaluate_row(row(3.0, condition="yellow")), "after the cooldown"
+    e.evaluate_row(row(0.0, 0.004, condition="green"))
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")), "after the cooldown"
 
 
 def test_kinds_simulated_and_master_switch():
     e = engine(cooldown_s=0, kinds={"true_count": False, "advantage": True})
-    assert e.evaluate_row(row(3.0, condition="yellow")) == []
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")) == []
     e = engine(cooldown_s=0, include_simulated=False)
-    assert e.evaluate_row(row(3.0, condition="yellow")) == []
-    assert [a["kind"] for a in e.evaluate_row(row(3.0, condition="yellow", is_simulated=False, table="real"))] == ["true_count"]
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")) == []
+    assert [a["kind"] for a in e.evaluate_row(row(3.0, 0.004, condition="green", is_simulated=False, table="real"))] == ["true_count"]
     e = engine(cooldown_s=0, enabled=False)
-    assert e.evaluate_row(row(3.0, condition="yellow")) == []
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")) == []
 
 
 # ---------------------------------------------------------------------------- notices / connection
 def test_new_shoe_rearms_and_unsupported_is_quiet():
     e = engine(cooldown_s=0)
-    assert e.evaluate_row(row(3.0, condition="yellow"))
-    assert e.evaluate_row(row(3.0, condition="yellow")) == []
+    assert e.evaluate_row(row(3.0, 0.004, condition="green"))
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")) == []
     (a,) = e.on_notice(row(0.0), "new_shoe", "cut card + announcement")
     assert a["kind"] == "new_shoe" and a["severity"] == "info"
-    assert e.evaluate_row(row(3.0, condition="yellow")), "re-armed by the new shoe"
+    assert e.evaluate_row(row(3.0, 0.004, condition="green")), "re-armed by the new shoe"
     assert e.on_notice(row(0.0, status="unsupported"), "new_shoe") == []
 
 
@@ -146,7 +146,7 @@ async def test_dispatch_to_enabled_channels_only():
         {"browser": BrowserChannel(sent.append), "desktop": DesktopChannel(command="/bin/true")},
         on_alert=calls.append,
     )
-    (a,) = e.evaluate_row(row(3.0, condition="yellow"))
+    (a,) = e.evaluate_row(row(3.0, 0.004, condition="green"))
     assert a["channels"] == ["browser"]
     await e.dispatch(a)
     assert sent == [{"type": "alert", "alert": a}]

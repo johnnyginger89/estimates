@@ -41,22 +41,37 @@ updates, ...) are renumbered away, so the events passed on carry a contiguous
 sequence unless feed messages were really lost - the core tracker invalidates the
 count on such a gap. After a reconnection the adapter yields
 ``ConnectionRestored(gap_free=True)`` only when ``resume_supported`` is set and
-the first re-delivered sequence number is ``<= last_seq + 1`` (nothing was lost);
-otherwise the count stays invalid until the next confirmed shoe. A card message
-that cannot be translated is treated as a protocol error (the stream fails and
-the count is invalidated) - a card is never silently dropped.
+the first re-delivered sequence number is ``last_seq`` or ``last_seq + 1``
+(nothing was lost); otherwise the count stays invalid until the next confirmed
+shoe.
+
+Sequence restarts: if the source restarts its numbering (server restart, new
+session, per-connection numbering) the adapter re-bases instead of dropping every
+later message as a "re-delivery". A restart is recognised when the first message
+after a reconnection is below the last position (or at/below it for a feed
+without ``resume_supported``), or when a whole payload mid-connection lies below
+the last position. The re-based events keep a monotonic sequence with a
+deliberate gap, so the tracker invalidates the count until the next confirmed shoe.
+
+A card message that cannot be translated is treated as a protocol error (the
+stream fails and the count is invalidated) - a card is never silently dropped.
+A card message that explicitly says ``face_up: true`` but carries no rank is
+passed on as ``card_missed`` (an exposed card that was not identified), never as
+a face-down card.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterable, Literal, Optional, Union
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from bjradar.core.events import ConnectionRestored, EventSource, parse_event
 from bjradar.core.rules import TableRules
@@ -194,6 +209,14 @@ def translate_message(msg: dict, mapping: FieldMapping, table_id: str):
                 val = int(val)
         d[name] = val
     d.update(mapping.constants.get(core, {}))
+    if core == "card_observed" and d.get("rank") is None and _explicitly_face_up(d.get("face_up")):
+        # An exposed card whose rank was not delivered (renamed field, mapping error,
+        # partial message) is a *missed* card, never a face-down UNSEEN one: it must
+        # invalidate the count instead of silently dropping out of it.
+        core = "card_missed"
+        d = {k: v for k, v in d.items() if k in _CARD_MISSED_KEEP}
+        d["type"] = core
+        d["reason"] = "feed card is face up but has no rank"
     try:
         return parse_event(d)
     except ValidationError as exc:
@@ -201,6 +224,21 @@ def translate_message(msg: dict, mapping: FieldMapping, table_id: str):
             raise FeedProtocolError(f"untranslatable {core} message: {exc.errors()[0].get('msg', exc)}") from exc
         log.warning("ignoring untranslatable %s message", core)
         return None
+
+
+_BOOL = TypeAdapter(bool)
+_CARD_MISSED_KEEP = {"table_id", "source", "seq", "ts", "round_id", "seat", "hand", "position"}
+
+
+def _explicitly_face_up(val: Any) -> bool:
+    """True when a mapped ``face_up`` value explicitly says the card is exposed."""
+    if val is None:
+        return False
+    try:
+        return bool(_BOOL.validate_python(val))
+    except ValidationError:
+        # not a boolean at all: let the event validation reject the message
+        return False
 
 
 def _model_fields() -> dict[str, tuple[str, ...]]:
@@ -219,6 +257,13 @@ def _model_fields() -> dict[str, tuple[str, ...]]:
 _FIELDS = _model_fields()
 
 
+
+_RECENT_MESSAGES = 4096
+
+
+def _digest(msg) -> str:
+    return hashlib.sha1(json.dumps(msg, sort_keys=True, default=str).encode()).hexdigest()
+
 class StructuredFeedAdapter(ProviderAdapter):
     """Authorised structured feeds (see module docstring)."""
 
@@ -233,9 +278,13 @@ class StructuredFeedAdapter(ProviderAdapter):
         self._http_transport = http_transport
         self._by_table: dict[str, tuple[FeedConfig, FeedTable]] = {}
         self._last_seq: dict[str, int] = {}
+        #: recently processed messages per table (seq -> content digest), to tell an
+        #: at-least-once duplicate from a restarted numbering
+        self._recent: dict[str, "OrderedDict[int, str]"] = {}
         self._skipped: dict[str, int] = {}
         self._connected_before: set[str] = set()
         self.ignored_messages = 0
+        self.sequence_resets = 0
         if not all_cfgs:
             self.enabled = False
             self.blocker = (
@@ -287,6 +336,7 @@ class StructuredFeedAdapter(ProviderAdapter):
     def _translate_all(self, cfg: FeedConfig, ft: FeedTable, table_id: str, payload: Any, state: dict) -> list:
         """Translate a payload; track the feed position (every message's seq, game event or not)."""
         out = []
+        msgs = []
         for msg in self._messages(cfg, payload):
             tbl = _get(msg, cfg.mapping.table_path)
             if tbl is not None and str(tbl) != ft.feed_table_id:
@@ -296,19 +346,45 @@ class StructuredFeedAdapter(ProviderAdapter):
                 seq = int(raw_seq) if raw_seq is not None else None
             except (TypeError, ValueError):
                 seq = None
+            msgs.append((msg, seq))
+        # highest position in this payload: a payload that reaches the last position is an
+        # overlapping re-delivery; one that lies entirely below it means the source restarted
+        payload_max = max((q for _, q in msgs if q is not None), default=None)
+        for msg, seq in msgs:
+            last_seen = self._last_seq.get(table_id)
+            reset = False
+            if seq is not None and last_seen is not None and seq <= last_seen:
+                if state["first"]:
+                    # first message after a reconnection: a feed without resume never re-delivers,
+                    # and a resuming feed must restart at (or after) the position we asked for
+                    reset = seq < last_seen or not cfg.resume_supported
+                else:
+                    # mid-connection: a message identical to one we already processed at that
+                    # position is a re-delivery (at-least-once delivery); anything else below
+                    # the last position means the numbering restarted. Content, not position
+                    # alone, decides: misreading a restart as duplicates would drop real
+                    # messages without leaving a gap.
+                    reset = self._recent.get(table_id, {}).get(seq) != _digest(msg)
             if state["first"]:
                 state["first"] = False
                 if table_id in self._connected_before:
                     # gap-free only if the feed resumes and continues right after the last position we saw
                     last = state["last_seq"]
-                    gap_free = cfg.resume_supported and last is not None and seq is not None and seq <= last + 1
+                    gap_free = (
+                        cfg.resume_supported and not reset and last is not None and seq is not None and seq <= last + 1
+                    )
                     out.append(ConnectionRestored(table_id=table_id, gap_free=gap_free, source=EventSource.STRUCTURED))
                 self._connected_before.add(table_id)
-            last_seen = self._last_seq.get(table_id)
-            if seq is not None and last_seen is not None and seq <= last_seen:
+            if reset:
+                self._rebase(cfg, table_id, seq, last_seen)
+            elif seq is not None and last_seen is not None and seq <= last_seen:
                 continue  # re-delivered after a resume: already processed
             if seq is not None:
                 self._last_seq[table_id] = seq
+                recent = self._recent.setdefault(table_id, OrderedDict())
+                recent[seq] = _digest(msg)
+                while len(recent) > _RECENT_MESSAGES:
+                    recent.popitem(last=False)
             ev = translate_message(msg, cfg.mapping, table_id)
             if ev is None:
                 self.ignored_messages += 1
@@ -321,6 +397,25 @@ class StructuredFeedAdapter(ProviderAdapter):
                 ev.seq = seq - self._skipped.get(table_id, 0)
             out.append(ev)
         return out
+
+    def _rebase(self, cfg: FeedConfig, table_id: str, seq: int, last_seen: int) -> None:
+        self._recent.pop(table_id, None)
+        self._rebase_numbering(cfg, table_id, seq, last_seen)
+
+    def _rebase_numbering(self, cfg: FeedConfig, table_id: str, seq: int, last_seen: int) -> None:
+        """The source restarted its sequence numbering (server restart / new session).
+
+        Without this, every later message would look like an already-processed
+        re-delivery and be dropped forever. The new numbering is re-based so the
+        events passed on stay monotonic for the tracker, with a deliberate gap of one
+        position: the tracker records a sequence gap and the count stays invalid until
+        the next confirmed shoe (events of the old numbering may have been lost).
+        """
+        last_emitted = last_seen - self._skipped.get(table_id, 0)
+        # emitted seq of this message (if it is a game event) = last_emitted + 2
+        self._skipped[table_id] = seq - (last_emitted + 2)
+        self.sequence_resets += 1
+        log.warning("feed %s table %s: sequence restarted (%s -> %s); re-based, count invalidated", cfg.key, table_id, last_seen, seq)
 
     # ------------------------------------------------------------------ transports
     async def stream(self, table: TableDescriptor) -> AsyncIterator[StreamItem]:

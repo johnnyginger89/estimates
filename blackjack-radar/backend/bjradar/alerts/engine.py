@@ -2,14 +2,17 @@
 
 Rules
 -----
-* ``true_count`` (opportunity): the true count crosses ``true_count_threshold``
-  *upwards*. It re-arms only after the true count fell below
+* ``true_count`` (opportunity): the true count is at/above ``true_count_threshold``
+  *and* the modelled advantage qualifies as an opportunity (mean > 0 and the
+  estimate is ``green``; ``yellow`` is accepted too when ``require_green`` is
+  off). A positive true count alone is never reported: at e.g. a 6:5 table the
+  house edge may not be overcome (a red row never produces an opportunity
+  alert). After firing it re-arms only once the true count fell below
   ``true_count_threshold - true_count_rearm`` (hysteresis), so a count that
   hovers around the threshold does not produce a stream of alerts.
 * ``advantage`` (opportunity): the estimated advantage crosses
-  ``advantage_threshold`` upwards (and, with ``require_green``, the estimate is
-  ``green``, i.e. positive with 95 % confidence). Re-arms when the condition is
-  no longer met.
+  ``advantage_threshold`` (> 0) upwards and qualifies as above. Re-arms when the
+  condition is no longer met.
 * ``new_shoe`` (info): the tracker confirmed a new shoe (not for tables whose
   counting is unsupported).
 * ``count_invalid`` (warning): the count became invalid, or counting was found
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from collections import deque
@@ -48,14 +52,17 @@ OPPORTUNITY = ("true_count", "advantage")
 class AlertConfig(BaseModel):
     """User-editable alert configuration (``GET|PUT /api/alerts/config``)."""
 
-    model_config = {"extra": "ignore"}
+    # non-finite numbers are rejected (NaN would silently disable a rule, inf is not JSON)
+    model_config = {"extra": "ignore", "allow_inf_nan": False}
 
     enabled: bool = True
-    true_count_threshold: float = 2.0
-    true_count_rearm: float = Field(0.5, ge=0)
-    advantage_threshold: float = Field(0.005, description="fraction, 0.005 = +0.5%")
+    true_count_threshold: float = Field(2.0, ge=-20, le=20)
+    true_count_rearm: float = Field(0.5, ge=0, le=20)
+    #: must be positive: an "opportunity" always requires a positive estimated advantage
+    advantage_threshold: float = Field(0.005, gt=0, le=1, description="fraction, 0.005 = +0.5%")
+    #: opportunity alerts require a ``green`` estimate (off: ``yellow`` - mean > 0 but uncertain - qualifies too)
     require_green: bool = True
-    cooldown_s: float = Field(300.0, ge=0)
+    cooldown_s: float = Field(300.0, ge=0, le=7 * 86400)
     include_simulated: bool = True
     kinds: dict[str, bool] = Field(
         default_factory=lambda: {"true_count": True, "advantage": True, "new_shoe": True, "count_invalid": True, "disconnect": True}
@@ -117,11 +124,28 @@ class AlertEngine:
         table_id = row.get("table_id") or ""
         if row.get("is_simulated") and not self.config.include_simulated:
             return None
+        if row.get("is_replay") or row.get("source") == "replay":
+            # A replayed recording is historical: never notify as if a table were live
+            # (and never send its original casino link).
+            self.suppressed += 1
+            return None
         if not self._cooldown_ok(table_id, kind):
             self.suppressed += 1
             return None
         self._last_fired[(table_id, kind)] = self.clock()
         return self._make(kind, row, severity, message)
+
+    def _qualifies(self, row: dict, adv: dict) -> bool:
+        """Is the row an *opportunity*? Positive finite mean advantage and a green (or, with
+        ``require_green`` off, yellow) estimate/condition. Red / grey / unknown never qualify."""
+        mean = adv.get("mean")
+        if not isinstance(mean, (int, float)) or isinstance(mean, bool) or not math.isfinite(mean) or mean <= 0:
+            return False
+        allowed = ("green",) if self.config.require_green else ("green", "yellow")
+        cls = adv.get("classification")
+        cond = row.get("condition")
+        # both the estimate's classification and the row condition (when present) must agree
+        return cls in allowed and (cond is None or cond in allowed)
 
     # ------------------------------------------------------------------ rules
     def evaluate_row(self, row: dict) -> list[dict]:
@@ -135,11 +159,15 @@ class AlertEngine:
         wager = row.get("wager") or {}
         tc = count.get("true_count_raw", count.get("true_count"))
         cfg = self.config
+        mean = adv.get("mean")
+        qualifies = self._qualifies(row, adv)
 
         if tc is not None:
             key = (table_id, "true_count")
             armed = self._armed.get(key, True)
-            if armed and tc >= cfg.true_count_threshold:
+            if armed and tc >= cfg.true_count_threshold and qualifies:
+                # the crossing is consumed only by a qualifying row: a red/house-edge row above the
+                # threshold neither alerts nor disarms (it fires once the estimate becomes positive)
                 self._armed[key] = False
                 if self._kind_on("true_count"):
                     msg = (
@@ -155,10 +183,9 @@ class AlertEngine:
             elif not armed and tc < cfg.true_count_threshold - cfg.true_count_rearm:
                 self._armed[key] = True
 
-        mean = adv.get("mean")
         if mean is not None:
             key = (table_id, "advantage")
-            level = mean >= cfg.advantage_threshold and (not cfg.require_green or adv.get("classification") == "green")
+            level = qualifies and mean >= cfg.advantage_threshold
             armed = self._armed.get(key, True)
             if armed and level:
                 self._armed[key] = False

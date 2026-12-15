@@ -26,7 +26,9 @@ Verdict (``insufficient_data`` / ``unfavourable`` / ``worth_studying``):
 * ``unfavourable`` if counting is unsupported (CSM / reshuffle every round), or
   - with enough data - penetration < 60 %, positive-advantage frequency < 5 %,
   break-even true count > +3, or recognition proxy < 97 %;
-* ``insufficient_data`` if fewer than 300 valid rounds or 3 complete shoes;
+* ``insufficient_data`` if fewer than 300 valid rounds or 3 complete shoes, or
+  if the table's rules are not confirmed or its shuffle method is unknown (the
+  EV model would describe rules that were never verified: no positive verdict);
 * ``worth_studying`` otherwise (positive-advantage states >= 5 % of rounds with
   adequate penetration and recognition). It is a research hint, not a promise
   of profit.
@@ -136,15 +138,22 @@ def table_analytics(
                 bad.append(f"Positive-advantage states are rare ({freq_adv:.1%} of valid rounds)")
             if accuracy is not None and accuracy < 0.97:
                 bad.append(f"Recognition proxy only {accuracy:.1%} (missed / low-confidence cards)")
+        unconfirmed: list[str] = []
+        if not rules.rules_confirmed:
+            unconfirmed.append("Rules not confirmed: no verdict")
+        if rules.shuffle_method == ShuffleMethod.UNKNOWN:
+            unconfirmed.append("Shuffle method unknown: no verdict")
         if bad:
             verdict = "unfavourable"
             reasons.extend(bad)
-        elif not enough:
+        elif unconfirmed or not enough:
             verdict = "insufficient_data"
-            reasons.append(
-                f"Need >= {MIN_VALID_ROUNDS} valid rounds and >= {MIN_SHOES} complete shoes "
-                f"(have {nv} and {len(complete)})"
-            )
+            if not enough:
+                reasons.append(
+                    f"Need >= {MIN_VALID_ROUNDS} valid rounds and >= {MIN_SHOES} complete shoes "
+                    f"(have {nv} and {len(complete)})"
+                )
+            reasons.extend(unconfirmed)
         else:
             verdict = "worth_studying"
             reasons.append(

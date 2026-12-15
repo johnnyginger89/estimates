@@ -15,6 +15,7 @@ export function createBrowserLiveStore(): LiveStore {
     fetchSystem: () => api.system(),
     fetchHealth: () => api.health(),
     fetchAlerts: () => api.alerts(200),
+    fetchSettings: () => api.settings(),
   });
 }
 

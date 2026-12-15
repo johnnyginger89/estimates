@@ -18,6 +18,8 @@ import {
 } from "../lib/tableQuery";
 import { fmtAge, fmtMoney, fmtNum, fmtPct, fmtSigned, fmtSignedPct, titleCase } from "../lib/format";
 import { CONDITION_COLOR, COLORS, signedColor, tcColor } from "../lib/theme";
+import { NO_REC_STALE, effectiveRow, freshnessOf, type EffectiveRow } from "../lib/effective";
+import { isReplayRow } from "../lib/dataSource";
 import {
   ConditionChip,
   ConnectionLabel,
@@ -28,6 +30,7 @@ import {
   NumberInput,
   PenetrationBar,
   RangeBar,
+  ReplayBadge,
   SimBadge,
   SortTh,
   StatTile,
@@ -208,13 +211,15 @@ const COLUMNS: { key: SortKey; label: string; align?: "right"; title: string }[]
   { key: "age", label: "Updated", align: "right", title: "Time since last update" },
 ];
 
-function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null; onOpen: (id: string) => void }) {
+function TableRowView({ row, age, onOpen }: { row: EffectiveRow; age: number | null; onOpen: (id: string) => void }) {
   const c = row.count;
   const countUsable = c.status !== "unsupported";
   const adv = row.advantage;
   const wager = row.wager;
   const reason = row.condition_reason || (adv?.reasons ?? []).join("; ");
-  const stale = row.stale || (age !== null && age > 30);
+  // `row` is already the effective row: stale / offline rows arrive grey with no wager
+  const stale = row.stale;
+  const grey = row.condition === "grey";
   const onKey = (e: KeyboardEvent<HTMLTableRowElement>) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -238,6 +243,7 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="truncate font-medium text-fg">{row.table_name}</span>
           {row.is_simulated ? <SimBadge compact /> : null}
+          {isReplayRow(row) ? <ReplayBadge /> : null}
         </div>
         <div className="text-[10.5px] text-fg-mute font-mono leading-none truncate">
           {row.rules_label}
@@ -257,7 +263,7 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
         <div className="flex items-center justify-end gap-1.5">
           <CountStatusChip status={c.status} issues={c.issue_text} />
           {countUsable && c.true_count !== null ? (
-            <Flash value={c.true_count} className="font-semibold text-[13px] w-12 text-right" style={{ color: c.status === "valid" ? tcColor(c.true_count) : COLORS.fgMute }}>
+            <Flash value={c.true_count} className="font-semibold text-[13px] w-12 text-right" style={{ color: c.status === "valid" && !grey ? tcColor(c.true_count) : COLORS.fgMute }}>
               {fmtSigned(c.true_count, 1)}
             </Flash>
           ) : (
@@ -274,7 +280,7 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
       <td className="r num">
         {adv ? (
           <div className="flex items-center justify-end gap-2" title={`95% range ${fmtSignedPct(adv.lo)} … ${fmtSignedPct(adv.hi)} (${adv.method})`}>
-            <RangeBar mean={adv.mean} lo={adv.lo} hi={adv.hi} width={48} />
+            <RangeBar mean={adv.mean} lo={adv.lo} hi={adv.hi} width={48} muted={grey} />
             <span className="flex flex-col items-end leading-[1.05]">
               <Flash value={+adv.mean.toFixed(4)} className="text-right font-semibold" style={{ color: row.condition === "grey" ? COLORS.fgMute : signedColor(adv.mean) }}>
                 {fmtSignedPct(adv.mean, 2)}
@@ -292,7 +298,7 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
         <span style={{ color: c.confidence >= 0.8 ? COLORS.fg : c.confidence > 0 ? COLORS.yellow : COLORS.fgMute }}>{fmtPct(c.confidence, 0)}</span>
       </td>
       <td className="r num">
-        {wager && wager.amount > 0 ? (
+        {wager && wager.amount > 0 && !grey ? (
           <span
             className="tip"
             data-tip={`Hypothetical ${wager.model} wager: ${fmtNum(wager.units, 1)} units${wager.notes.length ? `\n${wager.notes.join("\n")}` : ""}`}
@@ -307,7 +313,7 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
             tabIndex={0}
             data-tip={wager && wager.blocked_reasons.length ? `No recommendation:\n• ${wager.blocked_reasons.join("\n• ")}` : "No recommendation"}
           >
-            no rec
+            {row.client_block ? NO_REC_STALE : "no rec"}
           </span>
         )}
       </td>
@@ -326,7 +332,7 @@ function TableRowView({ row, age, onOpen }: { row: TableRow; age: number | null;
         <ConnectionLabel state={row.connection} latencyMs={row.latency_ms} />
       </td>
       <td className="r num" style={{ color: stale ? COLORS.yellow : COLORS.fgDim }}>
-        <span className={stale ? "tip" : undefined} data-tip={stale ? "Stale: no recent update — no recommendation" : undefined}>
+        <span className={stale ? "tip" : undefined} data-tip={stale ? (row.client_block ?? "Stale: no recent update — no recommendation") : undefined}>
           {stale ? "⚠ " : ""}
           {fmtAge(age)}
         </span>
@@ -344,20 +350,27 @@ export function Dashboard() {
   const [filters, setFilters] = usePersistentState<TableFilters>("bjr.dashboard.filters", EMPTY_FILTERS);
   const [sort, setSort] = usePersistentState<SortState>("bjr.dashboard.sort", DEFAULT_SORT);
 
-  const allRows = useMemo(() => Object.values(live.tables), [live.tables]);
+  const rawRows = useMemo(() => Object.values(live.tables), [live.tables]);
   const ages = useMemo(() => {
     const out: Record<string, number | null> = {};
-    for (const r of allRows) out[r.table_id] = rowAge(r, live.receivedAt[r.table_id], now);
+    for (const r of rawRows) out[r.table_id] = rowAge(r, live.receivedAt[r.table_id], now);
     return out;
-  }, [allRows, live.receivedAt, now]);
+  }, [rawRows, live.receivedAt, now]);
+  // client-side guard: stale (age > stale_after_s) or offline rows are grey with no wager,
+  // in the rows, the summary tiles, the filters and the sort order
+  const { staleAfterS, offline } = freshnessOf(live);
+  const allRows = useMemo(
+    () => rawRows.map((r) => effectiveRow(r, ages[r.table_id] ?? null, { staleAfterS, offline })),
+    [rawRows, ages, staleAfterS, offline],
+  );
   const providers = useMemo(() => {
     const m = new Map<string, string>();
-    for (const r of allRows) m.set(r.provider, r.provider_name || r.provider);
+    for (const r of rawRows) m.set(r.provider, r.provider_name || r.provider);
     return [...m.entries()].map(([key, name]) => ({ key, name })).sort((a, b) => a.name.localeCompare(b.name));
-  }, [allRows]);
+  }, [rawRows]);
   // sort by age only re-sorts on each tick when that column is active
   const rows = useMemo(
-    () => sortRows(filterRows(allRows, filters), sort, sort.key === "age" ? ages : {}),
+    () => sortRows(filterRows(allRows, filters), sort, sort.key === "age" ? ages : {}) as EffectiveRow[],
     [allRows, filters, sort, ages],
   );
 
@@ -375,7 +388,13 @@ export function Dashboard() {
           <div className="flex items-center gap-3 normal-case tracking-normal font-normal text-[11px] text-fg-mute">
             <span>Click a row for details · Enter to open · column headers sort</span>
             <span className="num">
-              {live.transport === "websocket" ? "streaming" : live.transport === "polling" ? "polling /api/tables" : "waiting for data"}
+              {live.loaded && offline
+                ? "OFFLINE — backend unreachable, no recommendations"
+                : live.transport === "websocket"
+                  ? "streaming"
+                  : live.transport === "polling"
+                    ? "polling /api/tables"
+                    : "waiting for data"}
             </span>
           </div>
         </div>

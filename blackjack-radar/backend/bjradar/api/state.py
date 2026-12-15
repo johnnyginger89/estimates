@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Optional
 
 from bjradar import __version__
 from bjradar.betting.strategy import BettingConfig
+from bjradar.core.counting import SYSTEMS
 
 from ..alerts.channels import BrowserChannel, DesktopChannel, TelegramChannel
 from ..alerts.engine import AlertConfig, AlertEngine
@@ -32,6 +34,31 @@ COUNT_SETTING_KEYS = {
     "flag_card_confidence": "flag_card_confidence",
     "shuffle_confirm_threshold": "shuffle_confirm_threshold",
 }
+
+
+def _load_config(model, data, name: str):
+    """Validate a persisted config; fall back to the defaults (safe) when it no longer validates."""
+    if not data:
+        return model()
+    try:
+        cfg = model.model_validate(data)
+    except Exception as exc:
+        log.warning("ignoring invalid persisted %s (defaults used): %s", name, exc)
+        return model()
+    if not _all_finite(cfg.model_dump()):
+        log.warning("ignoring persisted %s with non-finite numbers (defaults used)", name)
+        return model()
+    return cfg
+
+
+def _all_finite(obj) -> bool:
+    if isinstance(obj, float):
+        return math.isfinite(obj)
+    if isinstance(obj, dict):
+        return all(_all_finite(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return all(_all_finite(v) for v in obj)
+    return True
 
 
 class AppState:
@@ -66,15 +93,28 @@ class AppState:
             await self.store.init()
         persisted = await self.store.all_settings() if self.store is not None else {}
 
-        # persisted user settings override the environment defaults
+        # persisted user settings override the environment defaults; each value is re-validated
+        # with the API's rules (e.g. a non-finite stale_after_s persisted by an older version would
+        # disable the staleness guard for good) and invalid values are dropped
+        from .app import SettingsUpdate  # local import: app imports this module
+
         for api_key, value in (persisted.get("settings") or {}).items():
             if api_key in COUNT_SETTING_KEYS or api_key in ("worker_limit", "stale_after_s"):
                 try:
-                    setattr(s, api_key, value)
-                except Exception:  # pragma: no cover - ignore stale/invalid persisted values
-                    pass
-        betting = BettingConfig.model_validate(persisted["betting_config"]) if persisted.get("betting_config") else BettingConfig()
-        alert_cfg = AlertConfig.model_validate(persisted["alert_config"]) if persisted.get("alert_config") else AlertConfig()
+                    checked = SettingsUpdate.model_validate({api_key: value})
+                    v = getattr(checked, api_key)
+                    if v is None:
+                        raise ValueError("null")
+                    v = getattr(v, "value", v)
+                    if api_key == "counting_system":
+                        v = str(v).lower()
+                        if v not in SYSTEMS:
+                            raise ValueError(f"unknown counting system {v!r}")
+                    setattr(s, api_key, v)
+                except Exception as exc:
+                    log.warning("ignoring invalid persisted setting %s=%r: %s", api_key, value, exc)
+        betting = _load_config(BettingConfig, persisted.get("betting_config"), "betting_config")
+        alert_cfg = _load_config(AlertConfig, persisted.get("alert_config"), "alert_config")
 
         browser = BrowserChannel()
         token = s.telegram_bot_token.get_secret_value() if s.telegram_bot_token else None
@@ -86,7 +126,13 @@ class AppState:
         self.alerts = AlertEngine(alert_cfg, channels)
         self.paper = PaperLedger(betting.bankroll, enabled=bool(persisted.get("paper_enabled", False)))
         if self.store is not None:
-            self.paper.load(await self.store.list_paper_bets())
+            voided = self.paper.load(await self.store.list_paper_bets())
+            if voided:
+                # persist the voiding now (the ledger's on_change is wired only by the TableManager)
+                try:
+                    await self.store.write_batch(paper_bets=[b.to_row() for b in voided])
+                except Exception as exc:  # pragma: no cover - persistence must not prevent startup
+                    log.warning("could not persist %d voided paper bets: %s", len(voided), exc)
         if self.registry is None:
             self.registry = build_registry(s)
         if s.record_path is not None:

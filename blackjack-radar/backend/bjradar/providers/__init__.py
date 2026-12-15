@@ -36,6 +36,31 @@ __all__ = [
 ]
 
 
+def _safe_config_error(exc: Exception) -> str:
+    """Describe a feed-config loading error without echoing any configured value.
+
+    The feed configuration holds secrets (header values such as API keys), and the
+    blocker is returned by ``GET /api/providers``. Pydantic's default message embeds
+    a repr of the offending input, so only error locations and types are kept.
+    """
+    from pydantic import ValidationError
+
+    if isinstance(exc, ValidationError):
+        parts = []
+        for err in exc.errors(include_input=False, include_url=False, include_context=False):
+            loc = ".".join(str(p) for p in err.get("loc", ())) or "<root>"
+            parts.append(f"{loc}: {err.get('type', 'invalid')}")
+        shown = "; ".join(parts[:5]) + (f"; (+{len(parts) - 5} more)" if len(parts) > 5 else "")
+        return f"invalid feed configuration ({exc.error_count()} error(s)): {shown}"
+    if isinstance(exc, ValueError):
+        # json.JSONDecodeError and similar: position only (the message may quote file content)
+        lineno = getattr(exc, "lineno", None)
+        return "invalid JSON" + (f" at line {lineno}" if lineno is not None else "")
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__} (errno {exc.errno})" if exc.errno is not None else type(exc).__name__
+    return type(exc).__name__
+
+
 def build_registry(settings, *, sim_speed: Optional[float] = None, include_dedupe_demo: bool = True) -> ProviderRegistry:
     """Registry with every known adapter; only those in ``settings.providers_enabled`` may run.
 
@@ -76,7 +101,8 @@ def build_registry(settings, *, sim_speed: Optional[float] = None, include_dedup
         try:
             feed_cfgs = load_feed_configs(settings.feeds_config)
         except Exception as exc:
-            feed_error = f"could not load {settings.feeds_config}: {exc}"
+            feed_error = f"could not load {settings.feeds_config}: {_safe_config_error(exc)}"
+            log.warning("feed configuration not loaded: %s", feed_error)
     feeds = StructuredFeedAdapter(feed_cfgs)
     if feed_error:
         feeds.enabled = False

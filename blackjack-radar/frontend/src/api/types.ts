@@ -12,7 +12,7 @@
 export type Condition = "green" | "yellow" | "red" | "grey";
 export type CountStatus = "valid" | "incomplete" | "invalid" | "unsupported";
 export type ConnectionState = "connected" | "reconnecting" | "disconnected";
-export type DataMode = "simulated" | "live" | "mixed" | "none";
+export type DataMode = "simulated" | "live" | "mixed" | "replay" | "none";
 
 /** bjradar.core.rules.ShuffleMethod */
 export type ShuffleMethod = "shoe" | "csm" | "every_round" | "unknown";
@@ -219,6 +219,10 @@ export interface TableRow {
   condition: Condition;
   condition_reason: string;
   sources: TableSource[];
+  /** additive: event source of the table ("structured" | "vision" | "simulated" | "replay" | "manual") */
+  source?: string;
+  /** additive: true when the row replays a recorded session (never live data) */
+  is_replay?: boolean;
 }
 
 /** One point of ShoeTracker.history */
@@ -317,7 +321,8 @@ export interface TableDetail extends TableRow {
 export interface Health {
   status: string;
   version: string;
-  data_mode: DataMode;
+  /** a value outside DataMode (newer backend) is treated as non-live */
+  data_mode: DataMode | string;
   uptime_s: number;
 }
 

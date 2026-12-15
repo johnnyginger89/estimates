@@ -18,13 +18,22 @@ Responsibilities
   reconnection ``ConnectionRestored(gap_free=False)`` is injected unless the
   adapter itself vouches for a gap-free resume.
 * **Metrics.** Latency = local receipt time - source timestamp; staleness =
-  now - last receipt; events/s per table and overall.
+  now - last receipt; events/s per table and overall. A table is *stale* when
+  nothing arrived for ``stale_after_s`` or when the median of its recent
+  latencies (source lag) exceeds ``stale_after_s``.
+* **Replay.** Tables whose source is a replayed recording are never live: their
+  rows are grey (no wager, no opportunity alerts) and ``data_mode`` is never
+  ``live`` while one is monitored.
 * **Rows & broadcast.** ``TableRow`` dicts (see ARCHITECTURE.md) are computed
   with the advantage model and the betting module and pushed to subscribers at
   most ``broadcast_hz`` (<= 4) times per second per table.
 * **Alerts & paper.** Rows and tracker notices go through the
   :class:`~bjradar.alerts.engine.AlertEngine`; at each round start a paper bet
-  is recorded if paper mode is on and the hypothetical wager is positive.
+  is recorded if paper mode is on and the hypothetical wager is positive (sized
+  from the current paper bankroll). An open paper bet whose round cannot be
+  observed to its end (disconnect, count invalidated, new shoe, count restart,
+  next round without a round end, source ended, monitor stopped) is voided,
+  never settled.
 * **Persistence.** Tables, shoes, card slots (per completed round), history
   points, alerts and paper bets are written in batches every
   ``persist_interval_s`` seconds.
@@ -64,7 +73,7 @@ from ..config import Settings
 from ..paper.ledger import PaperBet, PaperLedger
 from ..providers.base import ProviderAdapter, ProviderRegistry, TableDescriptor, canonical_physical_key
 from .health import HealthMonitor, LatencyStats, RateMeter
-from .rows import condition_reason, derive_shoe_status, evaluate_table
+from .rows import condition_reason, derive_shoe_status, evaluate_table, is_replay
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +153,15 @@ class TableState:
     fp_hashes: deque = field(default_factory=lambda: deque(maxlen=FINGERPRINT_ROUNDS))
 
 
+def _table_key(desc: TableDescriptor) -> str:
+    """Dedupe key of a table. A blank physical key identifies nothing: such a table is
+    never merged with another one."""
+    ckey = canonical_physical_key(desc.physical_key or "")
+    if not ckey.strip():
+        return f"__unkeyed__:{desc.provider}:{desc.table_id}"
+    return ckey
+
+
 def _source_entry(desc: TableDescriptor) -> dict:
     return {"casino": desc.casino, "url": desc.url, "table_id": desc.table_id, "provider": desc.provider}
 
@@ -193,7 +211,8 @@ class TableManager:
         self.persist_last_error: Optional[str] = None
         self._flush_lock = asyncio.Lock()
         self._pending: dict[str, list] = {k: [] for k in ("tables", "shoes", "cards", "history", "alerts", "paper_bets")}
-        self._pnl_cache: tuple[float, float, float] = (0.0, 0.0, -1.0)
+        self._pnl_cache: tuple[float, float, Optional[float], float] = (0.0, 0.0, None, -1.0)
+        self._pnl_key: tuple = ()
         self.rows_computed = 0
         self.row_time_s = 0.0
         if self.paper.on_change is None:
@@ -246,6 +265,7 @@ class TableManager:
         for st in self.tables.values():
             if st.monitor_state not in ("merged", "ended", "restored"):
                 st.monitor_state = "stopped"
+            self._void_paper(st, "monitoring stopped before the round end")
             self._collect(st, cards=True, force_table=True)
         if self.store is not None:
             await self._flush()
@@ -262,16 +282,53 @@ class TableManager:
         if desc.table_id in self.tables or desc.table_id in self.merged:
             existing = self.tables.get(desc.table_id)
             if existing is not None and existing.monitor_state == "restored":
-                # rediscovered after a restart: attach the provider and start monitoring
+                # rediscovered after a restart: attach the provider and start monitoring.
+                # The tracker was built from the *persisted* descriptor; the rules (decks,
+                # shuffle method) may have changed since, so it is rebuilt from the current
+                # descriptor (it has seen no events: nothing is lost).
                 existing.descriptor = desc
                 existing.adapter_key = adapter.key
                 existing.monitor_state = "pending"
+                existing.tracker = self._new_tracker(desc)
+                existing.run_id = self.run_id
+                existing.card_log_ref = None
+                existing.card_log_done = 0
+                existing.hist_last = None
+                entry = _source_entry(desc)
+                if entry not in existing.sources:
+                    existing.sources.append(entry)
+                ckey = _table_key(desc)
+                if ckey != existing.canonical_key:
+                    if self._by_pkey.get(existing.canonical_key) == existing.table_id:
+                        del self._by_pkey[existing.canonical_key]
+                    existing.canonical_key = ckey
+                    self._by_pkey.setdefault(ckey, existing.table_id)
+                existing.dirty = True
+                self._queue_table(existing)
+                if self.recorder is not None:
+                    self.recorder.describe(desc)
                 if start:
                     self._start_worker(existing)
                 return True
             return False
-        ckey = canonical_physical_key(desc.physical_key)
+        ckey = _table_key(desc)
         primary_id = self._by_pkey.get(ckey)
+        inherited_sources: list[dict] = []
+        if primary_id is not None and primary_id in self.tables and self.tables[primary_id].monitor_state == "restored":
+            # The primary is a restored entry without a worker or a live source (its own
+            # offering was not rediscovered). Merging into it would leave the physical
+            # table unmonitored: promote this offering to primary instead.
+            dead = self.tables.pop(primary_id)
+            inherited_sources = list(dead.sources)
+            self.merged[primary_id] = desc.table_id
+            for k, v in list(self.merged.items()):
+                if v == primary_id:
+                    self.merged[k] = desc.table_id
+            if self._by_pkey.get(ckey) == primary_id:
+                del self._by_pkey[ckey]
+            self.paper.void(primary_id, "table replaced by another offering of the same physical table")
+            log.info("restored table %s replaced by %s (same physical key %s)", primary_id, desc.table_id, ckey)
+            primary_id = None
         if primary_id is not None and primary_id in self.tables:
             prim = self.tables[primary_id]
             entry = _source_entry(desc)
@@ -289,10 +346,10 @@ class TableManager:
             canonical_key=ckey,
             tracker=self._new_tracker(desc),
             run_id=self.run_id,
-            sources=[_source_entry(desc)],
+            sources=[*inherited_sources, *([] if _source_entry(desc) in inherited_sources else [_source_entry(desc)])],
             started_ts=self.clock(),
         )
-        if desc.table_id in self._restored:
+        if desc.table_id in self._restored or inherited_sources:
             st.recovered = True
         self.tables[desc.table_id] = st
         self._by_pkey[ckey] = desc.table_id
@@ -326,7 +383,7 @@ class TableManager:
                 table_id=desc.table_id,
                 descriptor=desc,
                 adapter_key=desc.provider,
-                canonical_key=canonical_physical_key(desc.physical_key),
+                canonical_key=_table_key(desc),
                 tracker=self._new_tracker(desc),
                 run_id=self.run_id,
                 sources=list(r.get("sources") or [_source_entry(desc)]),
@@ -390,6 +447,7 @@ class TableManager:
                         st.monitor_state = "ended"
                         st.dirty = True
                         st.connection = "disconnected"
+                        self._void_paper(st, "source ended before the round end")
                         self._collect(st, cards=True, force_table=True)
                         return
                     raise ConnectionError("stream ended unexpectedly")
@@ -400,6 +458,7 @@ class TableManager:
                     st.last_error = reason
                     if st.tracker.connected:
                         self._apply(st, ConnectionLost(table_id=st.table_id, reason=reason, source=st.descriptor.source))
+                    self._void_paper(st, "disconnected before the round end")
                     resumed = True
                     if not adapter.supports_reconnect:
                         st.monitor_state = "ended"
@@ -422,8 +481,14 @@ class TableManager:
 
     # ================================================================== event handling
     def _apply(self, st: TableState, ev) -> list:
+        """Apply an event generated by the manager itself (``ConnectionLost`` /
+        ``ConnectionRestored(gap_free=False)``). It is recorded like adapter events so
+        that a replay of the recording sees the outage (and invalidates the count)."""
+        if self.recorder is not None:
+            self.recorder.record(ev, st.descriptor)
         notices = st.tracker.apply(ev)
         st.dirty = True
+        self._void_on_notices(st, notices)
         self._after_apply(st, notices)
         return notices
 
@@ -449,6 +514,11 @@ class TableManager:
 
         notices = st.tracker.apply(ev)
         st.dirty = True
+        # before a paper bet may be opened for this event (RoundStarted). A shoe
+        # confirmed *by* a RoundEnded follows a fully observed round: that bet settles.
+        self._void_on_notices(
+            st, [n for n in notices if not (isinstance(ev, RoundEnded) and n.kind == "new_shoe")]
+        )
 
         if isinstance(ev, (CardObserved, CardMissed)):
             if st.fp_round != ev.round_id:
@@ -466,7 +536,8 @@ class TableManager:
             self._paper_round_start(st, ev)
         elif isinstance(ev, RoundEnded):
             if self.paper.enabled or self.paper._open:
-                self.paper.settle(st.table_id, ev.round_id)
+                if self.paper.settle(st.table_id, ev.round_id) is not None:
+                    self._pnl_cache = (0.0, 0.0, None, -1.0)  # bankroll changed: re-read now
             self._collect(st, cards=True)
             self._fingerprint(st, ev.round_id)
         self._after_apply(st, notices)
@@ -485,6 +556,19 @@ class TableManager:
                     self.alerts.submit(a)
         self._collect(st)
 
+    def _void_on_notices(self, st: TableState, notices: list) -> None:
+        """An open paper bet whose round can no longer be observed to its end on a
+        valid count (count invalidated, new shoe, unsupported shuffle) is voided."""
+        for n in notices:
+            if n.kind in ("count_invalidated", "new_shoe", "unsupported_detected"):
+                self._void_paper(st, f"{n.kind.replace('_', ' ')} before the round end")
+
+    def _void_paper(self, st: TableState, reason: str) -> None:
+        """Void the open paper bet of a table whose round can no longer be observed to its end."""
+        if self.paper._open.get(st.table_id) is not None:
+            self.paper.void(st.table_id, reason)
+            self._pnl_cache = (0.0, 0.0, None, -1.0)
+
     def _light_row(self, st: TableState) -> dict:
         """Identity + count of a table (enough for notice-driven alerts; cheaper than a full row)."""
         d = st.descriptor
@@ -493,6 +577,8 @@ class TableManager:
             "table_name": d.table_name,
             "url": d.url,
             "is_simulated": d.is_simulated,
+            "source": d.source.value,
+            "is_replay": is_replay(d),
             "currency": d.currency,
             "count": st.tracker.snapshot().to_dict(),
         }
@@ -510,6 +596,10 @@ class TableManager:
         self._queue_table(st)
 
     def _paper_round_start(self, st: TableState, ev: RoundStarted) -> None:
+        prev = self.paper._open.get(st.table_id)
+        if prev is not None and prev.round_id != ev.round_id:
+            # the previous round's end was never observed: no outcome is booked for it
+            self.paper.void(st.table_id, "round end not observed before the next round")
         if not self.paper.enabled:
             return
         row = self._compute_row(st)
@@ -575,6 +665,7 @@ class TableManager:
         await self.limiter.set_limit(n)
 
     def _reset_tracker(self, st: TableState) -> None:
+        self._void_paper(st, "count restarted before the round end")
         self._collect(st, cards=True, force_table=True)
         st.tracker = self._new_tracker(st.descriptor)
         st.run_id = self.run_id
@@ -609,19 +700,47 @@ class TableManager:
         return restart
 
     # ================================================================== rows
-    def _pnl(self) -> tuple[float, float]:
-        s, d, t = self._pnl_cache
+    def _pnl(self) -> tuple[float, float, Optional[float]]:
+        """Session / daily paper P&L and the effective bankroll for sizing.
+
+        In paper mode the bankroll used for sizing is the *current* paper bankroll
+        (start + settled net), never more than the configured bankroll: losses
+        reduce sizing and an exhausted paper bankroll blocks the wager. ``None``
+        means ``BettingConfig.bankroll``.
+        """
+        s, d, b, t = self._pnl_cache
         now = self.clock()
-        if now - t > 0.5:
-            s, d = (self.paper.session_pnl, self.paper.daily_pnl) if self.paper.enabled else (0.0, 0.0)
-            self._pnl_cache = (s, d, now)
-        return s, d
+        # cached for 0.5 s, but never across a change of the ledger
+        key = (self.paper.revision, len(self.paper.bets), self.paper.enabled, self.paper.bankroll_start)
+        if now - t > 0.5 or key != self._pnl_key:
+            self._pnl_key = key
+            if self.paper.enabled:
+                s, d = self.paper.session_pnl, self.paper.daily_pnl
+                net = sum(x.outcome_net or 0.0 for x in self.paper.settled())
+                b = min(float(self.betting.bankroll), self.paper.bankroll_start + net)
+            else:
+                s, d, b = 0.0, 0.0, None
+            self._pnl_cache = (s, d, b, now)
+        return s, d, b
+
+    def _source_lag_s(self, st: TableState) -> Optional[float]:
+        """Robust delay of the source data (median of the recent latencies, seconds)."""
+        m = st.latency.recent_median(9)
+        return None if m is None else m / 1000.0
 
     def _staleness(self, st: TableState, now: float) -> tuple[Optional[float], bool]:
+        """Seconds since the last receipt and whether the data is stale.
+
+        Data is stale when nothing arrived for ``stale_after_s`` *or* when the source
+        delivers it late: the median recent latency (receipt - source timestamp)
+        exceeds ``stale_after_s`` (a lagging / backlogged feed shows rounds that are
+        already over).
+        """
         if st.last_event_local is None:
             return now - st.started_ts, True
         s = now - st.last_event_local
-        return s, s > self.stale_after_s
+        lag = self._source_lag_s(st)
+        return s, s > self.stale_after_s or (lag is not None and lag > self.stale_after_s)
 
     def _compute_row(self, st: TableState, now: Optional[float] = None) -> dict:
         t0 = time.perf_counter()
@@ -637,10 +756,13 @@ class TableManager:
             extra.append({"restored": "Restored after restart: no live source yet", "ended": "Source ended", "stopped": "Monitoring stopped"}[st.monitor_state])
         if st.recovered and snap.status.value != "valid":
             extra.append("Monitor restarted: count restarts at the next confirmed shoe (never resumed)")
-        session_pnl, daily_pnl = self._pnl()
+        lag = self._source_lag_s(st)
+        if lag is not None and lag > self.stale_after_s:
+            extra.append(f"Source data delayed {lag:.0f} s (more than {self.stale_after_s:g} s)")
+        session_pnl, daily_pnl, bankroll = self._pnl()
         est, wager = evaluate_table(
             desc, st.tracker, snap, stale=stale, connected=connected, betting=self.betting,
-            session_pnl=session_pnl, daily_pnl=daily_pnl, extra_blockers=extra,
+            session_pnl=session_pnl, daily_pnl=daily_pnl, extra_blockers=extra, bankroll=bankroll,
         )
         provider = self.registry.get(st.adapter_key) if st.adapter_key in self.registry else None
         row = {
@@ -683,6 +805,8 @@ class TableManager:
             "reconnect_attempts": st.reconnect_attempts,
             "last_error": st.last_error,
             "source": desc.source.value,
+            "is_replay": is_replay(desc),
+            "source_lag_s": lag,
         }
         self.rows_computed += 1
         self.row_time_s += time.perf_counter() - t0
@@ -847,13 +971,20 @@ class TableManager:
         }
 
     def data_mode(self) -> str:
+        """``simulated`` | ``live`` | ``mixed`` | ``none``.
+
+        ``live`` only when every monitored table is a non-simulated live source. A
+        replayed recording is never live: any replay table makes the mode ``mixed``
+        (the documented non-live value; rows carry ``source="replay"`` /
+        ``is_replay``), unless every table is simulated.
+        """
         live = [st for st in self.tables.values() if st.monitor_state not in ("restored",)]
         if not live:
             return "none"
-        sims = {st.descriptor.is_simulated for st in live}
-        if sims == {True}:
+        kinds = {"simulated" if st.descriptor.is_simulated else ("replay" if is_replay(st.descriptor) else "live") for st in live}
+        if kinds == {"simulated"}:
             return "simulated"
-        if sims == {False}:
+        if kinds == {"live"}:
             return "live"
         return "mixed"
 

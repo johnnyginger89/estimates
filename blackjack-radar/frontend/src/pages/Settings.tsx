@@ -1,6 +1,6 @@
 /** Settings: counting configuration, thresholds, workers and the (hypothetical) betting model. */
 import { useEffect, useState, type ReactNode } from "react";
-import { api } from "../api/client";
+import { SETTINGS_KEYS, api } from "../api/client";
 import type { AppSettings, BettingConfig, BettingModel, DeckEstimation, TrueCountRounding } from "../api/types";
 import { ExtraFields } from "../components/ExtraFields";
 import { RampEditor, validateRamp } from "../components/RampEditor";
@@ -10,16 +10,7 @@ import { fmtMoney, fmtPct } from "../lib/format";
 import { COLORS } from "../lib/theme";
 import { ROUNDING_OPTIONS, SYSTEM_OPTIONS } from "../lib/options";
 
-const SETTINGS_KNOWN = [
-  "counting_system",
-  "tc_rounding",
-  "deck_estimation",
-  "worker_limit",
-  "stale_after_s",
-  "min_card_confidence",
-  "flag_card_confidence",
-  "shuffle_confirm_threshold",
-] as const;
+const SETTINGS_KNOWN = SETTINGS_KEYS;
 
 const BETTING_KNOWN = [
   "bankroll",
@@ -68,8 +59,8 @@ export function validateBetting(c: BettingConfig): string[] {
   return e;
 }
 
-/** Editable copy of a server object with save / revert. */
-function useDraft<T>(state: ApiState<T>, save: (v: T) => Promise<T>) {
+/** Editable copy of a server object with save / revert. `save` resolves to the stored value and an optional note. */
+function useDraft<T>(state: ApiState<T>, save: (v: T) => Promise<{ value: T; note?: string }>) {
   const [draft, setDraft] = useState<T | null>(null);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -83,8 +74,8 @@ function useDraft<T>(state: ApiState<T>, save: (v: T) => Promise<T>) {
     setMsg(null);
     try {
       const saved = await save(draft);
-      state.setData(saved);
-      setMsg({ ok: true, text: "Saved" });
+      state.setData(saved.value);
+      setMsg({ ok: true, text: saved.note ? `Saved — ${saved.note}` : "Saved" });
     } catch (e) {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -117,9 +108,15 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+/** PUT only the editable keys; the response-only `counts_restarted` flag becomes a note, never a draft field. */
+export async function saveCountingSettings(s: AppSettings): Promise<{ value: AppSettings; note?: string }> {
+  const r = await api.saveSettings(s);
+  return { value: r.settings, note: r.countsRestarted ? "counts restarted on every table (new count settings)" : undefined };
+}
+
 function CountingSettings() {
   const state = useApi((s) => api.settings(s), []);
-  const d = useDraft(state, api.saveSettings);
+  const d = useDraft(state, saveCountingSettings);
   if (!d.draft) return <Panel title="Counting & monitoring">{state.error ? <ErrorBanner error={state.error} onRetry={() => void state.reload()} /> : <Loading />}</Panel>;
   const s = d.draft;
   const set = <K extends keyof AppSettings>(k: K, v: AppSettings[K]) => d.setDraft({ ...s, [k]: v });
@@ -184,11 +181,13 @@ function CountingSettings() {
 
 function BettingSettings() {
   const state = useApi((s) => api.bettingConfig(s), []);
-  const d = useDraft(state, api.saveBettingConfig);
+  const d = useDraft(state, async (c: BettingConfig) => ({ value: await api.saveBettingConfig(c) }));
+  const [rampErrors, setRampErrors] = useState<string[]>([]);
   if (!d.draft) return <Panel title="Betting model (hypothetical)">{state.error ? <ErrorBanner error={state.error} onRetry={() => void state.reload()} /> : <Loading />}</Panel>;
   const c = d.draft;
   const set = <K extends keyof BettingConfig>(k: K, v: BettingConfig[K]) => d.setDraft({ ...c, [k]: v });
-  const errors = validateBetting(c);
+  // ramp rows not applied yet (duplicate true counts) must block saving
+  const errors = [...validateBetting(c), ...(c.model === "ramp" ? rampErrors : [])];
   return (
     <Panel title="Betting model (hypothetical)" right={<SaveBar dirty={d.dirty} saving={d.saving} msg={d.msg} errors={errors} onSave={() => void d.submit()} onRevert={d.revert} />}>
       <div className="flex flex-col gap-4">
@@ -246,7 +245,7 @@ function BettingSettings() {
           </div>
           {c.model === "ramp" ? (
             <div className="max-w-[420px]">
-              <RampEditor value={c.ramp} onChange={(r) => set("ramp", r)} maxUnits={c.spread} idPrefix="b-ramp" />
+              <RampEditor value={c.ramp} onChange={(r) => set("ramp", r)} maxUnits={c.spread} idPrefix="b-ramp" onErrorsChange={setRampErrors} />
             </div>
           ) : null}
         </Section>

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Iterable, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -102,26 +104,59 @@ class DesktopChannel(AlertChannel):
             return False
 
 
+#: ``bot<token>`` as it appears in a Bot API URL, raw or percent-encoded (e.g. a
+#: trailing ``%20``), up to the next path separator / quote / whitespace
+_BOT_PATH_RE = re.compile(r"bot\d+(?::|%3[aA])[^/\s\"'?#]*")
+#: a well-formed Bot API token: ``<numeric bot id>:<secret>``
+_TOKEN_FORMAT = re.compile(r"^\d+:[A-Za-z0-9_-]+$")
+
+
+def _secret_variants(secrets: Iterable[Optional[str]]) -> list[str]:
+    out: set[str] = set()
+    for sec in secrets:
+        if not sec:
+            continue
+        for v in (sec, sec.strip()):
+            if v:
+                out.add(v)
+                out.add(quote(v, safe=":"))
+                out.add(quote(v, safe=""))
+    # longest first, so a longer variant is not left half-redacted by a shorter one
+    return sorted(out, key=len, reverse=True)
+
+
+def _redact_text(text: str, variants: list[str]) -> str:
+    for v in variants:
+        if v in text:
+            text = text.replace(v, "***")
+    return _BOT_PATH_RE.sub("bot***", text)
+
+
 class _RedactFilter(logging.Filter):
     """Removes a secret from log records of third-party loggers (httpx logs request URLs,
-    and the Telegram Bot API puts the bot token in the URL path)."""
+    and the Telegram Bot API puts the bot token in the URL path).
 
-    def __init__(self, secret: str) -> None:
+    The raw token, its stripped and percent-encoded forms and any ``bot<id>:<...>`` URL
+    path segment are redacted (httpx logs the *encoded* URL, so a token with a character
+    that gets percent-encoded would otherwise slip through)."""
+
+    def __init__(self, *secrets: Optional[str]) -> None:
         super().__init__()
-        self.secret = secret
+        self.variants = _secret_variants(secrets)
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
         except Exception:  # pragma: no cover - malformed record
             return True
-        if self.secret in msg:
-            record.msg = msg.replace(self.secret, "***")
+        red = _redact_text(msg, self.variants)
+        if red != msg:
+            record.msg = red
             record.args = None
         return True
 
 
-_HTTP_LOGGERS = ("httpx", "httpcore")
+_HTTP_LOGGERS = ("httpx", "httpcore", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy")
 
 
 class TelegramChannel(AlertChannel):
@@ -138,28 +173,34 @@ class TelegramChannel(AlertChannel):
         transport: Optional[httpx.AsyncBaseTransport] = None,
         timeout: float = 10.0,
     ) -> None:
-        self._token = token or None
-        self.chat_id = chat_id or None
+        # a token copied from a .env file may carry surrounding whitespace: strip it
+        # (it would otherwise be percent-encoded into the URL or make the URL invalid)
+        self._token = token.strip() if token and token.strip() else None
+        self.chat_id = (chat_id.strip() if isinstance(chat_id, str) else chat_id) or None
+        self._token_invalid = bool(self._token) and not _TOKEN_FORMAT.match(self._token or "")
         self._client = httpx.AsyncClient(transport=transport, timeout=timeout) if self.available else None
         self.last_error: Optional[str] = None
         self._log_filter: Optional[_RedactFilter] = None
+        self._variants = _secret_variants([token, self._token])
         if self._token:
-            self._log_filter = _RedactFilter(self._token)
+            self._log_filter = _RedactFilter(token, self._token)
             for name in _HTTP_LOGGERS:
                 logging.getLogger(name).addFilter(self._log_filter)
 
     @property
     def available(self) -> bool:
-        return bool(self._token and self.chat_id)
+        return bool(self._token and self.chat_id and not self._token_invalid)
 
     @property
     def status(self) -> str:
-        if not self.available:
+        if not (self._token and self.chat_id):
             return "not configured (set BJR_TELEGRAM_BOT_TOKEN and BJR_TELEGRAM_CHAT_ID)"
+        if self._token_invalid:
+            return "unavailable: invalid bot token format (expected <bot id>:<secret>; check BJR_TELEGRAM_BOT_TOKEN)"
         return f"error: {self.last_error}" if self.last_error else "ready"
 
     def _redact(self, text: str) -> str:
-        return text.replace(self._token, "***") if self._token else text
+        return _redact_text(text, self._variants)
 
     async def send(self, alert: dict) -> bool:
         if not self.available or self._client is None:
@@ -178,7 +219,7 @@ class TelegramChannel(AlertChannel):
                 return False
             self.last_error = None
             return True
-        except (httpx.HTTPError, ValueError) as exc:
+        except Exception as exc:  # any failure (incl. httpx.InvalidURL) must surface in the status
             self.last_error = self._redact(f"{type(exc).__name__}: {exc}")[:200]
             log.warning("telegram alert failed: %s", self.last_error)
             return False

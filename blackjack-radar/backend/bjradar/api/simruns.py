@@ -112,7 +112,8 @@ class SimRunManager:
         if self.store is not None:
             try:
                 for r in await self.store.list_sim_runs(limit):
-                    runs.setdefault(r["run_id"], r)
+                    if r["run_id"] not in runs:
+                        runs[r["run_id"]] = self._from_store(r)
             except Exception:  # pragma: no cover
                 pass
         items = sorted(runs.values(), key=lambda r: r["created_ts"], reverse=True)[:limit]
@@ -123,13 +124,33 @@ class SimRunManager:
             out.append({k: r.get(k) for k in ("run_id", "kind", "status", "progress", "config", "error", "created_ts", "finished_ts")} | {"summary": summary})
         return out
 
+    @staticmethod
+    def _from_store(rec: dict) -> dict:
+        """A persisted run that is not in memory and not finished cannot be running any more
+        (a previous process was stopped): report it as interrupted, in ``list`` and ``get`` alike."""
+        if rec.get("status") in ("queued", "running"):
+            return dict(rec, status="error", error=rec.get("error") or "interrupted by a restart")
+        return rec
+
     async def get(self, run_id: str) -> Optional[dict]:
         rec = self.runs.get(run_id)
         if rec is None and self.store is not None:
             rec = await self.store.get_sim_run(run_id)
-            if rec is not None and rec["status"] in ("queued", "running"):
-                rec = dict(rec, status="error", error="interrupted by a restart")
+            if rec is not None:
+                rec = self._from_store(rec)
         return rec
 
     async def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+        # runs still queued/running are abandoned: record that instead of leaving "queued" behind
+        tasks = list(self._tasks)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for rec in list(self.runs.values()):
+            if rec["status"] in ("queued", "running"):
+                rec["status"] = "error"
+                rec["error"] = "interrupted by shutdown"
+                rec["finished_ts"] = time.time()
+                await self._persist(rec)

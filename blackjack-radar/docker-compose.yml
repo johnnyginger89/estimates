@@ -1,0 +1,34 @@
+# Default: SQLite in the "bjr-data" volume.
+#   docker compose up --build            -> http://localhost:8000
+# PostgreSQL instead of SQLite:
+#   docker compose --profile postgres up --build
+#   (and set BJR_DATABASE_URL below, see the commented line)
+services:
+  bjradar:
+    build: .
+    image: bjradar:latest
+    ports:
+      - "127.0.0.1:8000:8000"   # bound to localhost: the API has no authentication
+    environment:
+      BJR_PROVIDERS_ENABLED: "simulated,vision_sim"
+      BJR_SIM_TABLES: "12"
+      # BJR_DATABASE_URL: "postgresql+asyncpg://bjradar:bjradar@postgres:5432/bjradar"
+      # BJR_TELEGRAM_BOT_TOKEN: ""      # optional alert channel
+      # BJR_TELEGRAM_CHAT_ID: ""
+    volumes:
+      - bjr-data:/data
+    restart: unless-stopped
+
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bjradar
+      POSTGRES_PASSWORD: bjradar
+      POSTGRES_DB: bjradar
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+volumes:
+  bjr-data:
+  pg-data:

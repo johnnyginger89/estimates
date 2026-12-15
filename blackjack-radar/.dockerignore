@@ -1,0 +1,13 @@
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/*.egg-info
+frontend/dist
+frontend/screenshots
+frontend/test-results
+backend/data
+data
+*.db
+.env
+.git

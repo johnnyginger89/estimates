@@ -112,8 +112,8 @@ Other safeguards:
 ### When a table is green
 
 Each table is shown in one of four colours:
-- **Green**: the 95% interval of the estimated advantage is above 0. Only green rows can carry a modelled wager.
-- **Yellow**: the mean advantage is above 0 but uncertain.
+- **Green**: the 95% interval of the estimated advantage is above 0 *and* the count confidence (the probability that the true count is within ±0.5 of the shown value, given the uncertainty from unseen and low-confidence cards) is at least the betting minimum, 0.80 by default. Only green rows can carry a modelled wager.
+- **Yellow**: the mean advantage is above 0 but uncertain, or the interval is above 0 but count confidence is below that minimum.
 - **Red**: the estimated advantage is ≤ 0.
 - **Grey**: no trustworthy signal.
 

@@ -382,10 +382,12 @@ export function NumberInput({
   ariaLabel?: string;
 }) {
   const [text, setText] = useState(value === null ? "" : String(value));
-  useEffect(() => {
+  const sync = () => {
     const parsed = text.trim() === "" ? null : Number(text);
     if (parsed !== value) setText(value === null ? "" : String(value));
-    }, [value]);
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(sync, [value]);
   return (
     <input
       id={id}
@@ -399,6 +401,8 @@ export function NumberInput({
       aria-label={ariaLabel}
       className={className ?? "w-full"}
       value={text}
+      // on leaving the field show what was actually accepted (a parent may clamp or ignore the input)
+      onBlur={sync}
       onChange={(e) => {
         setText(e.target.value);
         const t = e.target.value.trim();

@@ -1,0 +1,266 @@
+@import "tailwindcss";
+
+/* ------------------------------------------------------------------ design tokens */
+@theme {
+  --font-sans: "Inter", "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Cascadia Mono", Menlo, Consolas,
+    "Liberation Mono", "DejaVu Sans Mono", monospace;
+
+  --color-ink-950: #05070a;
+  --color-ink-900: #090c11;
+  --color-ink-850: #0c1016;
+  --color-ink-800: #10151c;
+  --color-ink-750: #141a23;
+  --color-ink-700: #19212c;
+  --color-line: #222b37;
+  --color-line-strong: #2e3947;
+  --color-fg: #d4dae2;
+  --color-fg-dim: #9aa5b4;
+  --color-fg-mute: #66717f;
+
+  --color-cond-green: #22c55e;
+  --color-cond-yellow: #f5b014;
+  --color-cond-red: #ef4444;
+  --color-cond-grey: #6b7686;
+  --color-accent: #38bdf8;
+  --color-sim: #c084fc;
+}
+
+/* ------------------------------------------------------------------ base */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-ink-950 text-fg font-sans antialiased;
+    font-size: 13px;
+    background-image:
+      linear-gradient(rgba(56, 189, 248, 0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(56, 189, 248, 0.025) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+  ::selection {
+    background: rgba(56, 189, 248, 0.3);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2e3947 transparent;
+  }
+  :focus-visible {
+    outline: 1px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+  input,
+  select,
+  textarea {
+    @apply bg-ink-900 border border-line rounded-[3px] px-2 py-1 text-fg font-mono text-[12px];
+  }
+  input:focus,
+  select:focus {
+    @apply border-accent outline-none;
+  }
+  input[type="checkbox"] {
+    @apply p-0 w-3.5 h-3.5 accent-sky-400;
+  }
+  input:disabled,
+  select:disabled {
+    @apply opacity-50;
+  }
+}
+
+/* ------------------------------------------------------------------ components */
+@layer components {
+  .num {
+    @apply font-mono tabular-nums;
+  }
+  .panel {
+    @apply bg-ink-850/95 border border-line rounded-[3px];
+  }
+  .panel-head {
+    @apply flex items-center justify-between gap-3 px-3 h-8 border-b border-line bg-ink-800 text-[11px] uppercase tracking-[0.08em] text-fg-dim font-semibold;
+  }
+  .btn {
+    @apply inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[3px] border border-line-strong bg-ink-750 text-fg text-[12px] font-medium hover:bg-ink-700 hover:border-fg-mute disabled:opacity-40 disabled:pointer-events-none cursor-pointer select-none;
+  }
+  .btn-primary {
+    @apply border-sky-500/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 hover:border-sky-400;
+  }
+  .btn-danger {
+    @apply border-red-500/50 bg-red-500/10 text-red-200 hover:bg-red-500/20;
+  }
+  .label {
+    @apply text-[10.5px] uppercase tracking-[0.08em] text-fg-mute font-semibold;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 h-[18px] px-1.5 rounded-[2px] border text-[10px] font-semibold uppercase tracking-wider leading-none whitespace-nowrap;
+  }
+
+  /* dense data tables */
+  .dt {
+    @apply w-full border-collapse text-[12px];
+  }
+  .dt thead th {
+    @apply sticky top-0 z-10 bg-ink-800 text-fg-dim text-[10.5px] uppercase tracking-[0.06em] font-semibold text-left px-2 h-8 border-b border-line-strong whitespace-nowrap;
+  }
+  .dt tbody td {
+    @apply px-2 h-[30px] border-b border-line/70 whitespace-nowrap;
+  }
+  .dt tbody tr {
+    @apply transition-colors;
+  }
+  .dt tbody tr:hover {
+    @apply bg-ink-700/60;
+  }
+  .dt .r {
+    @apply text-right;
+  }
+}
+
+/* ------------------------------------------------------------------ row condition colouring */
+.row-green {
+  box-shadow: inset 3px 0 0 var(--color-cond-green);
+  background: linear-gradient(90deg, rgba(34, 197, 94, 0.1), rgba(34, 197, 94, 0.02) 40%, transparent);
+}
+.row-yellow {
+  box-shadow: inset 3px 0 0 var(--color-cond-yellow);
+  background: linear-gradient(90deg, rgba(245, 176, 20, 0.08), rgba(245, 176, 20, 0.015) 40%, transparent);
+}
+.row-red {
+  box-shadow: inset 3px 0 0 var(--color-cond-red);
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.06), transparent 40%);
+}
+.row-grey {
+  box-shadow: inset 3px 0 0 var(--color-cond-grey);
+  color: var(--color-fg-dim);
+}
+
+/* ------------------------------------------------------------------ flash on value change */
+@keyframes flash-up {
+  0% {
+    background-color: rgba(34, 197, 94, 0.45);
+    color: #eafff1;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes flash-down {
+  0% {
+    background-color: rgba(239, 68, 68, 0.45);
+    color: #fff0f0;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+@keyframes flash-neutral {
+  0% {
+    background-color: rgba(56, 189, 248, 0.35);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+.flash-up {
+  animation: flash-up 0.9s ease-out;
+}
+.flash-down {
+  animation: flash-down 0.9s ease-out;
+}
+.flash-neutral {
+  animation: flash-neutral 0.9s ease-out;
+}
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.pulse-dot {
+  animation: pulse-dot 1.6s ease-in-out infinite;
+}
+@keyframes sim-stripes {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 28px 0;
+  }
+}
+.sim-banner {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(192, 132, 252, 0.22) 0 7px,
+    rgba(192, 132, 252, 0.08) 7px 14px
+  );
+  animation: sim-stripes 1.8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .flash-up,
+  .flash-down,
+  .flash-neutral,
+  .pulse-dot,
+  .sim-banner {
+    animation: none;
+  }
+}
+
+/* ------------------------------------------------------------------ tooltips */
+.tip {
+  position: relative;
+}
+.tip[data-tip]:hover::after,
+.tip[data-tip]:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 0;
+  top: calc(100% + 4px);
+  z-index: 50;
+  width: max-content;
+  max-width: 380px;
+  white-space: pre-line;
+  padding: 6px 8px;
+  border: 1px solid var(--color-line-strong);
+  background: #0b0f15;
+  color: var(--color-fg);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  line-height: 1.4;
+  border-radius: 3px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+
+/* ------------------------------------------------------------------ recharts dark theme */
+.recharts-cartesian-grid line {
+  stroke: #1c2430;
+}
+.recharts-text {
+  fill: #7d8796;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.recharts-cartesian-axis-line,
+.recharts-cartesian-axis-tick-line {
+  stroke: #2e3947;
+}
+.recharts-legend-item-text {
+  font-size: 11px;
+  color: var(--color-fg-dim) !important;
+}
+.recharts-tooltip-cursor {
+  fill: rgba(255, 255, 255, 0.04);
+}
+.recharts-surface:focus,
+.recharts-wrapper:focus,
+.recharts-sector:focus {
+  outline: none;
+}

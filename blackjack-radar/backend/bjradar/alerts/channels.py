@@ -1,0 +1,164 @@
+"""Alert delivery channels: browser (WebSocket broadcast), desktop (notify-send), Telegram.
+
+Telegram uses the public Bot API (``https://api.telegram.org/bot<token>/sendMessage``)
+and is active only when both ``BJR_TELEGRAM_BOT_TOKEN`` and
+``BJR_TELEGRAM_CHAT_ID`` are set. The token is never logged or returned; error
+messages are redacted before they are stored.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+from typing import Awaitable, Callable, Optional
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+__all__ = ["AlertChannel", "BrowserChannel", "DesktopChannel", "TelegramChannel", "format_alert_text"]
+
+
+def format_alert_text(alert: dict) -> str:
+    """Plain-text rendering of an alert (Telegram / desktop)."""
+    prefix = "[SIMULATED] " if alert.get("is_simulated") else ""
+    lines = [f"{prefix}{alert.get('table_name') or alert.get('table_id') or 'Blackjack Radar'}", str(alert.get("message", ""))]
+    if alert.get("url"):
+        lines.append(str(alert["url"]))
+    lines.append("Hypothetical analytics only - no wager is placed.")
+    return "\n".join(lines)
+
+
+class AlertChannel:
+    """Base channel. ``status`` is a short human-readable availability string."""
+
+    name = "base"
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def status(self) -> str:
+        return "ready" if self.available else "unavailable"
+
+    async def send(self, alert: dict) -> bool:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        """Release resources."""
+
+
+class BrowserChannel(AlertChannel):
+    """Broadcasts ``{"type": "alert", "alert": ...}`` to WebSocket clients (the frontend
+    shows it and may raise a browser ``Notification``)."""
+
+    name = "browser"
+
+    def __init__(self, broadcast: Optional[Callable[[dict], None]] = None) -> None:
+        self.broadcast = broadcast
+
+    @property
+    def available(self) -> bool:
+        return self.broadcast is not None
+
+    async def send(self, alert: dict) -> bool:
+        if self.broadcast is None:
+            return False
+        self.broadcast({"type": "alert", "alert": alert})
+        return True
+
+
+class DesktopChannel(AlertChannel):
+    """Server-side desktop notification via ``notify-send`` (Linux, when installed)."""
+
+    name = "desktop"
+
+    def __init__(self, command: Optional[str] = None) -> None:
+        self.command = command if command is not None else shutil.which("notify-send")
+
+    @property
+    def available(self) -> bool:
+        return bool(self.command)
+
+    @property
+    def status(self) -> str:
+        return "ready (notify-send)" if self.available else "unavailable: notify-send not found on the server (browser notifications still work)"
+
+    async def send(self, alert: dict) -> bool:
+        if not self.command:
+            return False
+        title = ("[SIMULATED] " if alert.get("is_simulated") else "") + "Blackjack Radar"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.command, "--app-name=Blackjack Radar", title, format_alert_text(alert),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            rc = await asyncio.wait_for(proc.wait(), timeout=5)
+            return rc == 0
+        except (OSError, asyncio.TimeoutError) as exc:
+            log.warning("desktop notification failed: %s", exc)
+            return False
+
+
+class TelegramChannel(AlertChannel):
+    """Telegram Bot API ``sendMessage`` (only when token and chat id are configured)."""
+
+    name = "telegram"
+    API = "https://api.telegram.org"
+
+    def __init__(
+        self,
+        token: Optional[str],
+        chat_id: Optional[str],
+        *,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self._token = token or None
+        self.chat_id = chat_id or None
+        self._client = httpx.AsyncClient(transport=transport, timeout=timeout) if self.available else None
+        self.last_error: Optional[str] = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self._token and self.chat_id)
+
+    @property
+    def status(self) -> str:
+        if not self.available:
+            return "not configured (set BJR_TELEGRAM_BOT_TOKEN and BJR_TELEGRAM_CHAT_ID)"
+        return f"error: {self.last_error}" if self.last_error else "ready"
+
+    def _redact(self, text: str) -> str:
+        return text.replace(self._token, "***") if self._token else text
+
+    async def send(self, alert: dict) -> bool:
+        if not self.available or self._client is None:
+            return False
+        url = f"{self.API}/bot{self._token}/sendMessage"
+        payload = {"chat_id": self.chat_id, "text": format_alert_text(alert), "disable_web_page_preview": True}
+        try:
+            resp = await self._client.post(url, json=payload)
+            if resp.status_code != 200:
+                self.last_error = f"HTTP {resp.status_code}"
+                log.warning("telegram alert failed: HTTP %s", resp.status_code)
+                return False
+            data = resp.json()
+            if not data.get("ok", False):
+                self.last_error = self._redact(str(data.get("description", "not ok")))[:200]
+                return False
+            self.last_error = None
+            return True
+        except (httpx.HTTPError, ValueError) as exc:
+            self.last_error = self._redact(f"{type(exc).__name__}: {exc}")[:200]
+            log.warning("telegram alert failed: %s", self.last_error)
+            return False
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+
+SendFn = Callable[[dict], Awaitable[bool]]

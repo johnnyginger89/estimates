@@ -115,6 +115,9 @@ class TrackerConfig:
     #: an unreported track this close (fraction of the card width, index corners) to a reported card is
     #: the same card seen through a slightly misplaced detection and is merged into it
     duplicate_corner_frac: float = 0.35
+    #: ... unless both were detected in one frame with their index corners further apart than this
+    #: (the detector's own duplicate radius): two simultaneous distinct detections are two cards
+    distinct_corner_frac: float = 0.25
     #: the anchor moves by more than this (fraction of the card width) only when two consecutive
     #: consistent detections agree on the new place (a single misplaced detection never moves it)
     anchor_move_frac: float = 0.15
@@ -145,6 +148,11 @@ class TrackerConfig:
     ghost_burst_frames: int = 2
     ghost_late_min_cards: int = 3
     ghost_late_frac: float = 0.6
+    #: reported cards of the current round that are not detected while new cards with the same values
+    #: appear together (within ``ghost_burst_frames``) displaced by one common offset, in at least
+    #: ``shift_min_cards`` cards and two different seats / the dealer area, mean the camera moved: the
+    #: cards keep their identity (never reported again) and the count is invalidated
+    shift_min_cards: int = 2
 
 
 @dataclass
@@ -376,6 +384,10 @@ class FrameTracker:
         reason = self._check_ghosts(matched)
         if reason:
             invalid_reasons.append(reason)
+        # the round's reported cards all jumped to new places at once: the camera moved / zoomed
+        shift_reason = self._check_shift(matched)
+        if shift_reason:
+            invalid_reasons.append(shift_reason)
 
         # duplicate tracks of one physical card (e.g. created from an off-by-a-few-pixels detection)
         self._merge_duplicates(matched)
@@ -541,6 +553,86 @@ class FrameTracker:
             self._tracks.append(g)
         return reason
 
+    def _check_shift(self, matched: dict[int, Assignment]) -> Optional[str]:
+        """Re-attach new tracks that are the current round's reported cards seen at shifted places.
+
+        A camera move (pan / zoom) of more than the match radius makes every card of the round look
+        like a new card. Cards are dealt one at a time and stay where they are put, so several new
+        cards appearing together, each with the same value as a reported card of the round that is
+        not detected any more, all displaced by one common offset (in two or more seats / the dealer
+        area: a whole hand slid within one seat is not a camera move) are the same cards: they keep
+        their identity and the count is invalidated (cards could have come and gone meanwhile).
+        """
+        cfg = self.config
+        if self._round_id is None:
+            return None
+        absent = [o for o in self._tracks if o.reported and o.region != "burn" and o.tid not in matched
+                  and o.round_id == self._round_id]
+        if len(absent) < cfg.shift_min_cards:
+            return None
+        cands = [t for t in self._tracks if not t.reported and t.region != "burn" and t.tid in matched
+                 and t.first_frame > self._frame - cfg.ghost_burst_frames]
+        if len(cands) < cfg.shift_min_cards:
+            return None
+        readings = {n.tid: self._reading(n, matched[n.tid]) for n in cands}
+
+        def same(n: _Track, o: _Track) -> Optional[bool]:
+            """True: same value, None: unknown (not confidently different), False: different."""
+            r = readings[n.tid]
+            if r is None:
+                return None
+            if r[0] == "down":
+                return True if o.emitted_down and o.emitted_value is None else None
+            return o.emitted_value is not None and r[1] == o.emitted_value
+
+        def ref(o: _Track) -> Detection:
+            return o.anchor if o.anchor is not None else o.det
+
+        def pairs_for(dx: float, dy: float, weak: bool) -> list[tuple[_Track, _Track]]:
+            out, used = [], set()
+            for n in sorted(cands, key=lambda t: t.det.bbox[0]):
+                d = matched[n.tid].detection
+                best = None
+                for o in absent:
+                    if o.tid in used or o.region != n.region or ref(o).orientation != d.orientation:
+                        continue
+                    sv = same(n, o)
+                    if sv is False or (sv is None and not weak):
+                        continue
+                    r = ref(o)
+                    err = math.hypot(d.corner[0] - r.corner[0] - dx, d.corner[1] - r.corner[1] - dy)
+                    if err <= cfg.corner_match_frac * max(1.0, min(d.card_size)) and (best is None or err < best[0]):
+                        best = (err, o)
+                if best is not None:
+                    used.add(best[1].tid)
+                    out.append((n, best[1]))
+            return out
+
+        best_pairs: list[tuple[_Track, _Track]] = []
+        best_shift = (0.0, 0.0)
+        for n in cands:
+            d = matched[n.tid].detection
+            for o in absent:
+                if o.region != n.region or not same(n, o):
+                    continue
+                r = ref(o)
+                dx, dy = d.corner[0] - r.corner[0], d.corner[1] - r.corner[1]
+                if math.hypot(dx, dy) <= cfg.corner_match_frac * max(1.0, min(d.card_size)):
+                    continue  # not displaced (it would have matched): not a camera move
+                p = pairs_for(dx, dy, weak=False)
+                if len(p) > len(best_pairs):
+                    best_pairs, best_shift = p, (dx, dy)
+        if len(best_pairs) < cfg.shift_min_cards or len({(o.region, o.seat) for _, o in best_pairs}) < 2:
+            return None
+        adopt = pairs_for(*best_shift, weak=True)  # cards not read yet that sit on the shifted spots too
+        for n, o in adopt:
+            a = matched.pop(n.tid)
+            self._tracks.remove(n)
+            matched[o.tid] = Assignment(a.detection, o.region, o.seat, o.group, a.order, a.n_groups)
+            o.det, o.anchor, o.anchor_candidate, o.misses = a.detection, a.detection, None, 0
+        return (f"vision: {len(adopt)} cards jumped by ({best_shift[0]:.0f}, {best_shift[1]:.0f}) px at once "
+                f"(camera moved)")
+
     def _match(self, tracks: list[_Track], alist: list[Assignment]) -> tuple[dict[int, Assignment], list[Assignment]]:
         """Greedy matching by corner distance / IoU against each track's latest and anchor detections."""
         cfg = self.config
@@ -600,8 +692,15 @@ class FrameTracker:
             if t.tid in matched:
                 seen.setdefault((t.region, t.seat), []).append(t)
         for group in seen.values():
-            for t in group:
-                t.coexisted.update(o.tid for o in group if o is not t)
+            for i, t in enumerate(group):
+                dt = matched[t.tid].detection
+                for o in group[i + 1:]:
+                    do = matched[o.tid].detection
+                    cw = max(1.0, min(dt.card_size))
+                    if dt.orientation != do.orientation or math.hypot(
+                            dt.corner[0] - do.corner[0], dt.corner[1] - do.corner[1]) > cfg.distinct_corner_frac * cw:
+                        t.coexisted.add(o.tid)
+                        o.coexisted.add(t.tid)
         reported = [t for t in self._tracks if t.reported]
         if not reported:
             return

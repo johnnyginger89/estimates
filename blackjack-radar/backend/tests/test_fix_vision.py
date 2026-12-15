@@ -191,6 +191,84 @@ def test_camera_cut_to_empty_looking_table_is_not_a_new_round():
     assert snap.status is CountStatus.INVALID
 
 
+def _closeup(img: np.ndarray) -> np.ndarray:
+    """A felt-coloured close-up (the dealer area scaled up): passes the view check, shows no cards."""
+    import cv2
+    h, w = img.shape[:2]
+    return cv2.resize(img[0:h // 2, w // 4:3 * w // 4], (w, h))
+
+
+@pytest.mark.parametrize("n_closeup", [4, 8, 12, 30])
+def test_long_felt_closeup_is_never_a_new_round(n_closeup):
+    # vision#0 residual: a close-up longer than the ghost window (~4 s at 2 fps) re-reported every card
+    mid = TableVisualState(dealer=["5h", None], seats={2: [HandVisual(["6c", "4d"])], 5: [HandVisual(["3s", "2h"])]})
+    opts = preset("clean", seed=1)
+    close = [_closeup(render_table(mid, opts, frame_index=100 + i)) for i in range(n_closeup)]
+    steps = [(TableVisualState(), 3), (mid, 6)] + [(f, 1) for f in close] + [(mid, 6), (TableVisualState(), 6)]
+    _, c, evs = run_states(steps)
+    assert len(observed(evs)) == 6, "each card reported once"
+    assert len(kinds(evs, RoundStarted)) == 1
+    ended = [e.round_id for e in kinds(evs, RoundEnded)]
+    assert len(ended) == len(set(ended)) == 1, "one RoundEnded per round id"
+    snap = c.snapshot()
+    assert snap.cards_counted == 5 and snap.running_count == 5
+    assert snap.status is CountStatus.INVALID
+
+
+@pytest.mark.parametrize("n_empty", [6, 9, 20, 60])
+def test_ghosts_outlive_any_empty_run_and_round_end_is_not_repeated(n_empty):
+    tr = make()
+    clk = Clock()
+    x2, y2 = seat_xy(2)
+    x5, y5 = seat_xy(5)
+    dx, dy = DEALER
+    cards = table_round(x2, y2, dx, dy) + [det(x5, y5, "3"), det(x5 + 32, y5, "2")]
+    evs = clk.run(tr, [cards] * 6) + clk.run(tr, [[]] * n_empty)
+    assert len(kinds(evs, RoundEnded)) == 1
+    back = clk.run(tr, [cards] * 6)
+    assert kinds(back, ConnectionLost) and kinds(back, ConnectionRestored)
+    assert all(r.gap_free is False for r in kinds(back, ConnectionRestored))
+    assert not kinds(back, RoundStarted, CardObserved), "the same cards are not reported again"
+    end = clk.run(tr, [[]] * 6)
+    all_evs = evs + back + end
+    assert len(kinds(all_evs, RoundEnded)) == 1, "the resumed round does not end twice"
+    snap = feed(all_evs).snapshot()
+    assert snap.cards_counted == 5 and snap.running_count == 5 and snap.status is CountStatus.INVALID
+
+
+def test_new_round_dealt_one_card_at_a_time_after_long_idle_is_not_a_ghost():
+    # the next round's cards land on the old spots with the same values, one card at a time
+    tr = make()
+    clk = Clock()
+    x2, y2 = seat_xy(2)
+    dx, dy = DEALER
+    cards = [det(dx, dy, "5"), det(x2, y2, "6"), det(x2 + 32, y2, "4")]
+    evs = clk.run(tr, [cards] * 6) + clk.run(tr, [[]] * 20)
+    order = [cards[1], cards[0], cards[2]]
+    for n in range(1, 4):
+        evs += clk.run(tr, [order[:n]] * 4)
+    evs += clk.run(tr, [[]] * 6)
+    assert not kinds(evs, ConnectionLost, CardMissed)
+    assert len(observed(evs)) == 6 and len(kinds(evs, RoundStarted)) == 2 and len(kinds(evs, RoundEnded)) == 2
+    snap = feed(evs).snapshot()
+    assert snap.cards_counted == 6 and snap.running_count == 6 and snap.status is CountStatus.VALID
+
+
+def test_camera_pan_mid_round_does_not_recount_the_cards():
+    import cv2
+    mid = TableVisualState(dealer=["5h", None], seats={2: [HandVisual(["6c", "4d"])], 5: [HandVisual(["3s", "2h"])]})
+    opts = preset("clean", seed=1)
+    shift = np.float32([[1, 0, 60], [0, 1, 25]])
+    panned = [cv2.warpAffine(render_table(mid, opts, frame_index=50 + i), shift, (1600, 900),
+                             borderMode=cv2.BORDER_REPLICATE) for i in range(6)]
+    _, c, evs = run_states([(TableVisualState(), 3), (mid, 6)] + [(f, 1) for f in panned]
+                           + [(mid, 6), (TableVisualState(), 6)])
+    assert len(observed(evs)) == 6, "each card reported once"
+    snap = c.snapshot()
+    assert snap.cards_counted == 5 and snap.running_count == 5
+    assert snap.status is CountStatus.INVALID
+
+
 def test_view_check_tells_empty_table_from_no_table():
     layout = default_layout()
     opts = preset("heavy", seed=4)
@@ -278,16 +356,65 @@ def test_confident_different_card_next_to_reported_card_is_kept():
     assert [o.rank for o in observed(evs)] == ["2", "3"]
 
 
-def test_same_value_tight_fan_uses_measured_fan_offset():
+def test_same_value_tight_fan_is_two_cards_without_measured_fan_offset():
+    # two simultaneous distinct detections are two cards, even of the same value and without a measured
+    # fan offset (layout.fan_offset_rel defaults to None and nothing sets it)
     x, y = seat_xy(3)
     off = 0.3 * W
     frames = [[det(x, y, "5")]] * 4 + [[det(x, y, "5"), det(x + off, y, "5")]] * 5
-    # without a measured layout a same-value card within 0.35 card widths is taken for a duplicate
-    assert [o.rank for o in observed(Clock().run(make(), frames))] == ["5"]
+    assert default_layout().fan_offset_rel is None
+    assert [o.rank for o in observed(Clock().run(make(), frames))] == ["5", "5"]
     layout = default_layout()
     layout.fan_offset_rel = 0.3
     assert TableLayout.from_json(layout.to_json()).fan_offset_rel == 0.3
     assert [o.rank for o in observed(Clock().run(make(layout), frames))] == ["5", "5"]
+
+
+def test_same_value_card_placed_while_first_is_undetected_is_still_reported():
+    # the second ten lands while the first is not detected (dealer's hand): its first detection is taken
+    # for the first card, but as soon as both are seen together the second card is a card of its own
+    x, y = seat_xy(3)
+    off = 0.3 * W
+    frames = [[det(x, y, "K")]] * 4 + [[det(x + off, y, "T")]] + [[det(x, y, "K"), det(x + off, y, "T")]] * 5
+    frames += [[]] * 4
+    evs = Clock().run(make(), frames)
+    assert sorted(o.rank for o in observed(evs)) == ["K", "T"]
+    snap = feed(evs).snapshot()
+    assert snap.cards_counted == 2 and snap.running_count == -2 and snap.status is CountStatus.VALID
+
+
+def test_stray_duplicate_never_seen_together_is_still_merged():
+    # a misplaced detection of the reported card (never detected together with it) is the same card
+    x, y = seat_xy(3)
+    off = 0.3 * W
+    frames = [[det(x, y, "5")]] * 4 + ([[det(x + off, y, "5")]] + [[det(x, y, "5")]] * 2) * 3 + [[]] * 4
+    evs = Clock().run(make(), frames)
+    assert [o.rank for o in observed(evs)] == ["5"]
+    assert not kinds(evs, CardMissed, ConnectionLost)
+
+
+def test_unreadable_same_value_neighbour_seen_together_is_missed_not_dropped():
+    # a distinct detection next to a reported card that is never read stably: invalidate, never drop
+    x, y = seat_xy(3)
+    off = 0.3 * W
+    frames = [[det(x, y, "5")]] * 4 + [[det(x, y, "5"), det(x + off, y, None, conf=0.1)]] * 5 + [[]] * 4
+    evs = Clock().run(make(), frames)
+    assert [o.rank for o in observed(evs)] == ["5"]
+    assert len(kinds(evs, CardMissed)) == 1
+    assert feed(evs).snapshot().status is CountStatus.INVALID
+
+
+@pytest.mark.parametrize("s3", [["Kc", "Td", "Qh", "Jc"], ["5c", "5d", "6h", "6c"]])
+def test_tight_fan_of_same_values_is_counted_or_invalidated(s3):
+    # vision#2 residual: same-value cards fanned at 0.30 card widths, default layout (no fan offset)
+    steps = [(TableVisualState(), 3)] + [
+        (TableVisualState(dealer=["9h"], seats={3: [HandVisual(s3[:n])]}), 5) for n in range(2, 5)
+    ] + [(TableVisualState(), 6)]
+    _, c, evs = run_states(steps, fan_dx=0.30)
+    truth = ["9"] + [x[0] for x in s3]
+    snap = c.snapshot()
+    assert snap.status is CountStatus.VALID
+    assert snap.cards_counted == len(truth) and snap.running_count == hilo_running_count(truth)
 
 
 # ------------------------------------------------------------------ vision#3: burn card reappearing

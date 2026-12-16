@@ -171,7 +171,7 @@ Every setting can be set by environment variable (prefix `BJR_`, see `backend/bj
 
 ```bash
 cd backend
-python -m pytest -q -m "not slow"      # 567 tests, about 5 min on 4 cores
+python -m pytest -q -m "not slow"      # 836 tests, about 6 min on 4 cores
 python -m pytest -q -m slow            # long statistical / vision sweeps
 BJR_TEST_POSTGRES_URL=postgresql+asyncpg://... python -m pytest -q tests/test_storage.py
 
@@ -234,7 +234,16 @@ Measured on a 4-core cloud VM; numbers vary with hardware.
 
 - **Vision:**
   - Validated on synthetic frames only.
-  - A card that is fully covered or outside the frame is never detected. That is a silent miss the tracker cannot notice unless round history or a card counter exposes it.
+  - When it is unsure of a card's identity or of the view (pan, zoom, occlusion, a card moved, a frame-size change), the tracker invalidates the count rather than guessing. The aim is "never VALID and wrong", and it is met in most cases but not all. Measured on synthetic sessions:
+    - **Stress oracle**, 7,168 sessions with perfect, dropped and unread detections: 15 VALID-and-wrong. The tracker before this rework had 330.
+    - **Adversarial scenarios** (568 runs of ghosts, pans, zooms, nudges, slides, occluders and tight fans): 4 VALID-and-wrong. All 4 are tight fans (cards overlapping to 0.20–0.28 card widths) under heavy noise. The checks had no other failures.
+    - **Checker sweep** (12 seeds × 3 noise levels): 33/36 VALID and exact. The other 3 are INVALID, never wrong; in that seed the synthetic renderer draws a split hand inside the neighbouring seat.
+  - Remaining silent-miss cases:
+    - A card that is never detected in any frame (fully covered, off-screen, or dealt during a stream stall) cannot be counted. Most of the remaining errors are this case.
+    - Fans tighter than about 0.3 card widths under noise can undercount (about 2 in 13 sessions at 0.33 with medium noise).
+  - The price is more invalidated counts. Heavy placement jitter, cards that occlude each other's index, low frame rates, and a hole card put down away from its spot all invalidate often. In a worst-case occlusion stress test, about 46% of sessions were invalidated. An identical round re-dealt on exactly the same spots is invalidated by design.
+  - The checks assume hands fan to the right, as on the tested layouts.
+  - Rule-dependent checks, such as whether the dealer may stand, need the table rules, and providers do not pass them yet.
   - Real use needs a measured layout and rank templates from your own labelled screenshots.
 - **Advantage model:**
   - It is linear in true count (clipped at ±10) and does not model the extra advantage of deep counts.

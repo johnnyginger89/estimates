@@ -483,6 +483,10 @@ class CameraRegistration:
             return self.last
         feat, keep = self._features(frame)
         if feat.shape != self._ref.shape:
+            # the frame size changed (window resize, new capture region): the reference no longer
+            # applies. This frame is a view gap; the reference is dropped and learnt again from the
+            # next frame that shows the table, so the tracker is not left blind for good.
+            self.reset()
             self.last = ViewRegistration("lost")
             return self.last
         H, W = frame.shape[:2]

@@ -598,6 +598,22 @@ class FrameTracker:
         for a in assigns:
             by_key.setdefault((a.region, a.seat), []).append(a)
 
+        # A reported burn card is remembered (by position) so it is never reported twice. A later burn card
+        # put on the same spot once that card has left is another card: a confident reading of another
+        # value there retires the remembered card (its count stands) so the new one is reported.
+        burn_dets = [a.detection for k, v in by_key.items() if k[0] == "burn" for a in v
+                     if a.detection.face_up and a.detection.rank is not None
+                     and a.detection.confidence >= cfg.conflict_confidence]
+        if burn_dets:
+            for t in [t for t in self._tracks if t.region == "burn" and t.reported and t.misses > cfg.drop_after
+                      and t.emitted_value is not None]:
+                cw = min(t.det.card_size) if min(t.det.card_size) > 0 else float(min(t.det.bbox[2:]))
+                for d in burn_dets:
+                    if (RANK_TO_INDEX[d.rank] != t.emitted_value
+                            and math.hypot(d.center[0] - t.det.center[0], d.center[1] - t.det.center[1]) <= cw):
+                        self._tracks.remove(t)
+                        break
+
         matched: dict[int, Assignment] = {}  # tid -> assignment
         free: dict[tuple, list[Assignment]] = {}
         for key, alist in by_key.items():

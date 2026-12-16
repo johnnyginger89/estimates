@@ -371,3 +371,38 @@ def test_rank_flip_flag_clears_only_on_a_read_at_the_first_place():
     f = _tens([det(X3 + 38, Y3, "Q")], later=[det(X3 + 38, Y3, "T")])
     assert kinds(f.events, CardMissed)
     assert f.snap().status is not CountStatus.VALID
+
+
+def test_second_burn_card_of_another_value_on_the_burn_spot_is_counted():
+    """A later burn card of another value put on the remembered burn spot is a new card (H4-2)."""
+    bx, by = 1400.0, 120.0
+    f = Feed()
+    rnd = [det(DX, DY, "9"), det(X3, Y3, "8"), det(X3 + 32, Y3, "7")]
+    f.run([[det(bx, by, "5")]] * 6 + [[]] * 6 + [rnd] * 8 + [[]] * 8 + [[det(bx, by, "J")]] * 6 + [[]] * 6)
+    assert_exact_valid(f, ["5", "9", "8", "7", "J"])
+
+
+def test_burn_card_seen_again_after_a_dropout_is_not_counted_twice():
+    bx, by = 1400.0, 120.0
+    f = Feed()
+    rnd = [det(DX, DY, "9"), det(X3, Y3, "8"), det(X3 + 32, Y3, "7")]
+    f.run([[det(bx, by, "5")]] * 6 + [[]] * 6 + [rnd] * 8 + [[]] * 8 + [[det(bx, by, "5")]] * 6 + [[]] * 6)
+    assert_exact_valid(f, ["5", "9", "8", "7"])
+
+
+@pytest.mark.parametrize("hits", [1, 2])
+@pytest.mark.parametrize("dxs", [20, 32, 50])
+@pytest.mark.parametrize("fol", [(-20, -70), (10, -60)])
+def test_dealer_card_seen_briefly_then_another_of_its_rank_off_its_spot_is_never_dropped(hits, dxs, fol):
+    """A dealer card read for a frame or two next to the dealer's first card, then a card of the same rank
+    elsewhere: the two may be different cards, so the brief one is never silently dropped as settled (it is
+    counted or the count is invalidated - never VALID one card short)."""
+    base = [det(DX, DY, "7"), det(X3, Y3, "2"), det(X3 + 32, Y3, "3"), det(X4, Y4, "9"), det(X4 + 32, Y4, "T")]
+    lying, follower = det(DX + dxs, DY, "8"), det(DX + fol[0], DY + fol[1], "8")
+    f = Feed()
+    f.run([base] * 6 + [base + [lying]] * hits + [base + [follower]] * 8 + [[]] * 6)
+    s = f.snap()
+    if s.status is CountStatus.VALID:
+        assert s.cards_counted == 7
+    else:
+        assert s.status is CountStatus.INVALID

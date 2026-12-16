@@ -388,19 +388,79 @@ def test_moved_card_original_reappearing_makes_the_new_one_a_card():
 
 # ------------------------------------------------------------------ partial view (O1, S5, panend)
 def test_part_of_the_table_out_of_view_invalidates_once_and_rounds_still_end():
-    # a camera move cut seat 7 off for good: the round in progress is invalidated (cards may be dealt
-    # there unseen), but rounds still end and the next round's cards are counted (no stuck round)
+    # a camera move cut seat 7 off for good. Mid round (the dealer has his card) an empty seat 7 receives
+    # no card this round: no gap (F4: a slow pan cutting off an empty edge seat). The next round is dealt
+    # while seat 7 is out of view (cards may be dealt there unseen): invalidated once, but rounds still end
+    # and its cards are counted (no stuck round)
     hidden = {("seat", 7)}
     f = Feed()
     f.run([OLD] * 6)
     f.run([OLD] * 6 + [[]] * 6, hidden=hidden)
     assert len(kinds(f.events, RoundEnded)) == 1
-    assert len(kinds(f.events, ConnectionLost)) == 1
+    assert not kinds(f.events, ConnectionLost)
+    assert_exact_valid(f, OLD_TRUTH)
     nxt = [det(DX, DY, "T"), det(X2, Y2, "9"), det(X2 + 32, Y2, "8")]
-    f.run([nxt[:1]] * 3 + [nxt[:2]] * 3 + [nxt] * 6 + [[]] * 6, hidden=hidden)
+    f.run([nxt[1:2]] * 3 + [nxt[:2]] * 3 + [nxt] * 6 + [[]] * 6, hidden=hidden)
     assert len(kinds(f.events, RoundEnded)) == 2
+    assert len(kinds(f.events, ConnectionLost)) == 1
     assert_invalid(f, truth=OLD_TRUTH + ["T", "9", "8"])
     assert all(r.gap_free is False for r in kinds(f.events, ConnectionRestored))
+
+
+@pytest.mark.parametrize("seat", [5, 6])
+def test_hidden_seat_holding_cards_or_right_of_cards_is_a_gap(seat):
+    # a hidden seat matters mid round when it holds cards (5) or the seat to its left does (6: seat 5's
+    # hand fans / splits to the right, into it)
+    f = Feed()
+    f.run([OLD] * 6)
+    f.run([OLD] * 6, hidden={("seat", seat)})
+    f.run([OLD] * 3 + [[]] * 6)
+    assert len(kinds(f.events, ConnectionLost)) == 1
+    assert_invalid(f, truth=OLD_TRUTH)
+
+
+def test_seat_hidden_during_the_initial_deal_is_a_gap_after_it_is_closed():
+    # seat 7 cut off while the round is dealt (no dealer card yet): it may have received cards unseen - the
+    # gap counts even after the dealer's card closed the initial deal
+    f = Feed()
+    f.run([OLD[1:2]] * 2, hidden={("seat", 7)})
+    f.run([OLD] * 6, hidden={("seat", 7)})
+    f.run([OLD] * 3 + [[]] * 6)
+    assert len(kinds(f.events, ConnectionLost)) == 1
+
+
+def test_seat_hidden_after_the_first_card_before_the_dealers_card_is_a_gap():
+    # the initial deal is open until the dealer's card (not only until the round's first card): seat 7 cut
+    # off while seats 2 and 5 get their first cards may have received one unseen
+    f = Feed()
+    f.run([OLD[1:2]] * 3)
+    f.run([[OLD[1], OLD[3]]] * 3, hidden={("seat", 7)})
+    f.run([OLD[:2] + OLD[3:4]] * 3 + [OLD] * 6, hidden={("seat", 7)})
+    f.run([OLD] * 3 + [[]] * 6)
+    assert len(kinds(f.events, ConnectionLost)) == 1
+
+
+def test_seat_hidden_during_one_rounds_deal_does_not_taint_the_next_round():
+    # the deal-time memory of hidden regions is per round: in the next round seat 7 (empty) is cut off only
+    # after the dealer's card - no second gap
+    f = Feed()
+    f.run([OLD[1:2]] * 2, hidden={("seat", 7)})
+    f.run([OLD] * 6 + [[]] * 6, hidden={("seat", 7)})
+    assert len(kinds(f.events, ConnectionLost)) == 1
+    nxt = [det(DX, DY, "T"), det(X2, Y2, "9"), det(X2 + 32, Y2, "8")]
+    f.run([[]] * 2 + [nxt[1:2]] * 3 + [nxt[:2]] * 3)
+    f.run([nxt] * 8 + [[]] * 6, hidden={("seat", 7)})
+    assert len(kinds(f.events, RoundEnded)) == 2
+    assert len(kinds(f.events, ConnectionLost)) == 1
+
+
+def test_empty_seat_cut_off_mid_round_ends_the_round_valid():
+    # the round ends while an empty seat (3: its left neighbour 2 holds cards, but 4 is checked here) is
+    # out of view: nothing could be collected there unseen
+    f = Feed()
+    f.run([OLD] * 6)
+    f.run([OLD] * 6 + [[]] * 6, hidden={("seat", 4)})
+    assert_exact_valid(f, OLD_TRUTH)
 
 
 def test_cards_out_of_view_do_not_look_like_an_empty_table():
@@ -556,9 +616,10 @@ def _learn_fan(f: Feed, rounds: int = 2) -> list[str]:
 def test_gap_in_a_fan_reports_the_card_in_between_missed(gap):
     # P5: a gap of about two fan steps between neighbouring cards of a hand (the table's fan step learned
     # from its hands)
+    # (the step before a hit is learned from 8 hit gaps: four rounds)
     x3, y3 = seat_xy(3)
     f = Feed()
-    _learn_fan(f)
+    _learn_fan(f, rounds=4)
     _round(f, [det(x3, y3, "K"), det(DX, DY, "6"), det(x3 + 32, y3, "3"), det(x3 + 32 * (1 + gap), y3, "4")])
     assert [(m.seat, m.position) for m in kinds(f.events, CardMissed)] == [(3, 3)]
     assert f.snap().status is CountStatus.INVALID

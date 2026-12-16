@@ -55,6 +55,25 @@ recheck from the identity (``recheck_every``). A region counts as out of view
 less ``hidden_margin_frac`` card widths) is inside the frame. After a few lost
 frames the scale search and the recovery only run on every
 ``lost_retry_every``-th frame (speed).
+
+A large textured object moving over a still table (the dealer's torso and arms
+at the top of the view) can win the global correlation and look like a camera
+move. Two checks keep that from being registered as one:
+
+* an affine fit with shear (``max_shear``) is no camera motion (a pan / zoom /
+  roll has none) and is rejected - such a fit bends the image to follow the
+  moving object while the seats stay put;
+* a move is *verified* (``verify``) on the seat bands of the table
+  (``verify_bands``, the lower part of the view where the player areas are):
+  each band of the frame, mapped back by the transform, is phase-correlated
+  with the reference; a band that matches confidently
+  (``verify_min_response``) but is left more than ``verify_tol_px`` off
+  refutes the move. A refuted move - and a frame whose global correlation is
+  too weak - is still ``"still"`` when a band is *anchored*: it matches the
+  reference confidently (``anchor_response``) within ``still_shift_px`` in the
+  canonical framing (the seats have not moved: only part of the view is
+  covered or changing). An anchored frame skips the scale search and the
+  recovery (speed). Otherwise it is ``"lost"``.
 """
 
 from __future__ import annotations
@@ -265,6 +284,11 @@ class RegistrationConfig:
     recover_max_scale: float = 1.7
     recover_max_rotation_deg: float = 15.0
     recover_max_anisotropy: float = 1.25
+    #: ... and shear: a camera rotates, zooms and tilts, it does not shear the image; an affine fit with a
+    #: shear (``|A01 + A10|``, zero for a rotation) above this followed something moving in front of the
+    #: camera (the dealer's torso: the top of the frame sheared against the seats) - rejected (ECC
+    #: refinement, recovery and following alike)
+    max_shear: float = 0.025
     #: an ECC transform with a rotation below this (degrees), the frame centre moved at most
     #: ``still_shift_px`` and the zoom within ``still_scale`` of 1 is "still"
     still_rotation_deg: float = 0.4
@@ -277,6 +301,25 @@ class RegistrationConfig:
     #: correlation ``recheck_margin`` higher (another optimum) replaces the followed one (once confirmed)
     recheck_every: int = 8
     recheck_margin: float = 0.05
+    #: a move must hold where the table is: things that move in front of a static camera (the dealer's torso
+    #: and arms at the top of the frame) drag the global estimate along. A transform away from the canonical
+    #: framing is verified on the seat areas (``verify_bands``: canonical rectangles x0, y0, x1, y1 as
+    #: fractions of the frame): mapped back into canonical coordinates by the transform, each band must
+    #: phase-correlate with the reference at a residual shift of at most ``verify_tol_px`` frame pixels
+    #: (the presets' jitter and the measurement noise stay below it, a torso drags by 20 px and more)
+    #: wherever its response reaches ``verify_min_response`` (a band without a clear peak - occluded,
+    #: out of view - is no evidence either way). A transform a band refutes is rejected: if the canonical
+    #: framing passes the same test the frame is "still" (the camera did not move), otherwise "lost".
+    verify: bool = True
+    verify_bands: tuple = ((0.0, 0.55, 0.43, 1.0), (0.57, 0.55, 1.0, 1.0))
+    verify_tol_px: float = 14.0
+    verify_min_response: float = 0.15
+    #: the seat bands also *anchor* the canonical framing: when no band refutes it and at least one
+    #: correlates with the reference at its place (residual within ``still_shift_px``) with a response of at
+    #: least ``anchor_response``, the camera has not moved - whatever covers the rest of the frame (a torso,
+    #: an arm): "still" at once, without the scale search and the recovery (speed), and in place of a
+    #: refuted move. Close-ups and other scenes correlate far below it.
+    anchor_response: float = 0.35
 
 
 @dataclass
@@ -370,7 +413,10 @@ class CameraRegistration:
         self._tracked = 0
         self._ref_half: Optional[np.ndarray] = None
         self._shape_px: tuple[int, int] = (1, 1)
+        self._band_hann: dict = {}
         self.last = ViewRegistration()
+        #: last verification: per band (dx, dy, response) of the residual shift (debug)
+        self.last_bands: list = []
 
     @property
     def has_reference(self) -> bool:
@@ -468,6 +514,14 @@ class CameraRegistration:
             reg = self._register_pc(feat, keep, W, H, retry)
             if reg.status == "lost" and cfg.recover and retry and not self._too_hidden(reg):
                 reg = self._recover(feat, keep, W, H, reg, prev_candidate) or reg
+        if reg.status == "moved" and cfg.verify and not self._verified(feat, reg.matrix):
+            # the move does not hold on the seat areas: something in front of the camera moved
+            self._candidate = None
+            if self._anchored(feat):
+                self._learn(feat, keep)
+                reg = ViewRegistration("still", 1.0, 0.0, 0.0, reg.response)
+            else:
+                reg = ViewRegistration("lost", reg.scale, reg.tx, reg.ty, reg.response)
         self._lost_streak = self._lost_streak + 1 if reg.status == "lost" else 0
         self._fresh_candidate = self._candidate is not None and self._candidate is not cand_before
         if reg.status == "moved":
@@ -477,11 +531,54 @@ class CameraRegistration:
         self.last = reg
         return reg
 
+    def _anchored(self, feat: np.ndarray) -> bool:
+        """The seat bands show the table in its canonical framing (see ``anchor_response``)."""
+        cfg = self.config
+        return cfg.verify and self._verified(feat, None) and any(
+            r >= cfg.anchor_response and math.hypot(dx, dy) <= cfg.still_shift_px for dx, dy, r in self.last_bands)
+
+    def _verified(self, feat: np.ndarray, matrix: Optional[np.ndarray]) -> bool:
+        """No seat band (``verify_bands``) refutes the transform ``matrix`` (canonical -> frame pixels; None:
+        the canonical framing): mapped back by it, every band with a clear phase-correlation peak against
+        the reference lies within ``verify_tol_px`` of its place."""
+        cfg = self.config
+        f = float(max(1, int(cfg.downscale)))
+        h, w = feat.shape
+        if matrix is None:
+            warped = feat
+        else:
+            m = np.asarray(matrix, np.float64).copy()
+            m[:, 2] /= f
+            warped = cv2.warpAffine(feat, m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        self.last_bands = []
+        ok = True
+        for x0, y0, x1, y1 in cfg.verify_bands:
+            a, b, c, d = int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)
+            if c - a < 8 or d - b < 8:
+                continue
+            key = (c - a, d - b)
+            if key not in self._band_hann:
+                self._band_hann[key] = cv2.createHanningWindow(key, cv2.CV_32F)
+            ref = np.ascontiguousarray(self._ref[b:d, a:c], np.float32)
+            cur = np.ascontiguousarray(warped[b:d, a:c], np.float32)
+            if float(cur.std()) < 1e-6 or float(ref.std()) < 1e-6:
+                continue
+            (dx, dy), resp = cv2.phaseCorrelate(ref, cur, self._band_hann[key])
+            self.last_bands.append((dx * f, dy * f, float(resp)))
+            if resp >= cfg.verify_min_response and math.hypot(dx * f, dy * f) > cfg.verify_tol_px:
+                ok = False
+        return ok
+
     def _register_pc(self, feat: np.ndarray, keep: np.ndarray, W: int, H: int, search: bool = True) -> ViewRegistration:
         """Phase-correlation registration (translation, and a scale search when ``search``; see the
         module docstring)."""
         cfg = self.config
         best = (*self._correlate(feat, 1.0), 1.0)
+        if best[0] < cfg.accept_response and self._anchored(feat):
+            # the seat areas are where they belong: something covers the rest of the frame
+            self._candidate = None
+            self._learn(feat, keep)
+            return ViewRegistration("still", 1.0, 0.0, 0.0, best[0])
         if best[0] < cfg.accept_response and search:
             n = int(round((cfg.max_scale - cfg.min_scale) / cfg.coarse_step))
             for k in range(n + 1):
@@ -567,9 +664,13 @@ class CameraRegistration:
         zoom = math.sqrt(abs(float(np.linalg.det(A))))
         rot = math.degrees(math.atan2(A[1, 0] - A[0, 1], A[0, 0] + A[1, 1]))
         if not (cfg.recover_min_scale <= zoom <= cfg.recover_max_scale and abs(rot) <= cfg.recover_max_rotation_deg
-                and sv[1] > 0 and sv[0] / sv[1] <= cfg.recover_max_anisotropy):
+                and sv[1] > 0 and sv[0] / sv[1] <= cfg.recover_max_anisotropy and self._unsheared(A)):
             return None, float(cc)
         return out, float(cc)
+
+    def _unsheared(self, A: np.ndarray) -> bool:
+        """The linear part ``A`` of a transform has no more shear than a camera gives (``max_shear``)."""
+        return abs(float(A[0, 1]) + float(A[1, 0])) <= self.config.max_shear
 
     def _is_still(self, m: np.ndarray) -> bool:
         """``m`` is the canonical framing up to camera jitter (``still_*``)."""
@@ -650,7 +751,7 @@ class CameraRegistration:
                                             None, 1)
         except cv2.error:
             return None
-        if not np.all(np.isfinite(warp)) or cc < cfg.refine_min_cc:
+        if not np.all(np.isfinite(warp)) or cc < cfg.refine_min_cc or not self._unsheared(warp[:, :2]):
             return None
         m = warp.astype(np.float64)
         m[:, 2] *= f

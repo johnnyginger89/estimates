@@ -268,7 +268,9 @@ def test_camera_pan_mid_round_does_not_recount_the_cards():
     assert len(observed(evs)) == 6, "each card reported once"
     snap = c.snapshot()
     assert snap.cards_counted == 5 and snap.running_count == 5
-    assert snap.status is CountStatus.INVALID
+    # the pan is registered: only the empty seat 7 is cut off, after the dealer got his card - it can
+    # receive no card this round, so the count stays valid (it was invalidated before the F4 fix)
+    assert snap.status is CountStatus.VALID
 
 
 def test_view_check_tells_empty_table_from_no_table():

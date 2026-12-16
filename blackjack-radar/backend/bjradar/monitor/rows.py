@@ -12,10 +12,18 @@ from bjradar.ev.advantage import AdvantageEstimate, estimate_advantage
 
 from ..providers.base import TableDescriptor
 
-__all__ = ["shuffle_method_blocker", "derive_shoe_status", "condition_reason", "evaluate_table", "REPLAY_BLOCKER", "is_replay"]
+__all__ = [
+    "shuffle_method_blocker", "derive_shoe_status", "condition_reason", "evaluate_table", "REPLAY_BLOCKER",
+    "UNCALIBRATED_BLOCKER", "is_replay",
+]
 
 #: blocker of every table whose data comes from a replayed recording (rules 6 / 7: never live)
 REPLAY_BLOCKER = "Replayed recording - historical data, not a live table"
+#: blocker of every table read with an uncalibrated recognition profile
+UNCALIBRATED_BLOCKER = (
+    "UNCALIBRATED profile: card recognition for this game has not been validated on real recordings "
+    "(no advantage, no recommendation, no alerts)"
+)
 
 
 def is_replay(desc: TableDescriptor) -> bool:
@@ -96,6 +104,8 @@ def evaluate_table(
     blockers = list(extra_blockers or [])
     if is_replay(desc):
         blockers.insert(0, REPLAY_BLOCKER)
+    if desc.uncalibrated:
+        blockers.insert(0, UNCALIBRATED_BLOCKER)
     sm = shuffle_method_blocker(rules, tracker)
     if sm:
         blockers.append(sm)

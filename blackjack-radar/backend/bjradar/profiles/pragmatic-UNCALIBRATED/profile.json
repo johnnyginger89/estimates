@@ -1,0 +1,6 @@
+{
+  "name": "Pragmatic Play live blackjack (UNCALIBRATED placeholder)",
+  "calibrated": false,
+  "notes": "Placeholder only. Its layout is the synthetic one and its rank templates are the built-in synthetic ones: nothing has been measured on Pragmatic Play video yet (no calibration recording received). Tables using this profile run the vision pipeline so you can check alignment, but they are flagged UNCALIBRATED: no advantage, no bet recommendation and no alerts. It becomes usable only after calibration on a real recording (measured layout, rank templates from labelled frames, evaluate-recording accuracy check) and confirmed rules.",
+  "recommended_min_width": 1200
+}

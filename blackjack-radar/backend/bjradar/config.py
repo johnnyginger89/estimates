@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -23,7 +23,7 @@ from bjradar.core.counting import SYSTEMS, CountConfig, DeckEstimation, TrueCoun
 __all__ = ["Settings", "default_data_dir", "PROVIDER_KEYS"]
 
 #: provider adapter keys known to the registry
-PROVIDER_KEYS = ("simulated", "vision_sim", "replay", "structured_feed", "screen", "pragmatic", "evolution", "playtech")
+PROVIDER_KEYS = ("simulated", "vision_sim", "replay", "structured_feed", "screen", "desktop", "pragmatic", "evolution", "playtech")
 
 
 def default_data_dir() -> Path:
@@ -102,6 +102,20 @@ class Settings(BaseSettings):
     screen_layout: Optional[Path] = None
     screen_templates: Optional[Path] = None
     screen_rules: Optional[str] = None  # JSON TableRules confirmed by the user
+    #: desktop watcher (read-only screenshots of regions of the user's own screen, see
+    #: :mod:`bjradar.providers.desktop`): table list file (default ``<data_dir>/desktop_tables.json``)
+    desktop_config: Optional[Path] = None
+    #: the user's explicit acknowledgement that they may observe the windows they mark
+    desktop_authorized: bool = False
+    desktop_fps: float = Field(2.0, gt=0, le=10)
+    desktop_max_tables: int = Field(12, ge=1, le=64)
+    #: user profile directory (default ``<data_dir>/profiles``); built-in profiles are always available
+    desktop_profiles_dir: Optional[Path] = None
+    #: DEVELOPMENT / TEST ONLY: ``synthetic`` replaces the real screen by a fake screen of synthetic tables
+    #: (rows are labelled SIMULATED). Never set by default.
+    desktop_fake: Optional[Literal["synthetic"]] = None
+    #: serve the screen snapshot / preview endpoints to non-loopback clients (default: refused)
+    desktop_allow_remote: bool = False
 
     # ------------------------------------------------------------------ alerts (secrets: env only)
     telegram_bot_token: Optional[SecretStr] = None
@@ -172,6 +186,19 @@ class Settings(BaseSettings):
             flag_card_confidence=self.flag_card_confidence,
             shuffle_confirm_threshold=self.shuffle_confirm_threshold,
         )
+
+    def resolved_desktop_config(self) -> Path:
+        return self.desktop_config if self.desktop_config is not None else self.data_dir / "desktop_tables.json"
+
+    def resolved_desktop_profiles_dir(self) -> Path:
+        return self.desktop_profiles_dir if self.desktop_profiles_dir is not None else self.data_dir / "profiles"
+
+    @field_validator("desktop_fake", mode="before")
+    @classmethod
+    def _fake_mode(cls, v: Any) -> Any:
+        if isinstance(v, str) and v.strip().lower() in ("", "none", "off", "false", "0"):
+            return None
+        return v.strip().lower() if isinstance(v, str) else v
 
     def resolved_frontend_dist(self) -> Path:
         if self.frontend_dist is not None:

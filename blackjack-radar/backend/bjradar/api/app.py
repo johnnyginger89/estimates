@@ -7,12 +7,13 @@ wagers are hypothetical, simulated data carries ``is_simulated: true``.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import math
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Literal, Optional
 from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -52,6 +53,23 @@ class SettingsUpdate(BaseModel):
     min_card_confidence: Optional[float] = Field(None, ge=0, le=1)
     flag_card_confidence: Optional[float] = Field(None, ge=0, le=1)
     shuffle_confirm_threshold: Optional[float] = Field(None, gt=0, le=1)
+
+
+class DesktopSnapshotRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    monitor: int = Field(1, ge=1, le=16)
+    max_width: int = Field(1600, ge=160, le=3840)
+    format: Literal["jpeg", "png"] = "jpeg"
+
+
+def _is_loopback(host: str) -> bool:
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class PaperEnable(BaseModel):
@@ -477,6 +495,100 @@ def create_app(
             st.manager.unsubscribe(q)
 
     # ================================================================== frontend (SPA)
+    # ================================================================== desktop watcher (read-only screen regions)
+    def _desktop(request: Request):
+        reg = _state(request).registry
+        if reg is None or "desktop" not in reg:
+            raise HTTPException(404, "desktop provider not available")
+        return reg.get("desktop")
+
+    def _require_capture(request: Request, adapter) -> None:
+        """Screen pixels leave the process only when capture is authorised and enabled, and (by default)
+        only to a client on this computer."""
+        if not adapter.enabled:
+            raise HTTPException(403, f"screen capture not allowed: {adapter.blocker or 'desktop provider disabled'}")
+        host = request.client.host if request.client is not None else ""
+        if not settings.desktop_allow_remote and not _is_loopback(host):
+            raise HTTPException(403, "screen images are only served to this computer (set BJR_DESKTOP_ALLOW_REMOTE=true "
+                                     "to override)")
+
+    @app.get("/api/desktop/status")
+    async def desktop_status(request: Request) -> dict:
+        adapter = _desktop(request)
+        out = await asyncio.to_thread(adapter.status)
+        m = _state(request).manager
+        out["tables_configured"] = len(adapter.tables)
+        out["tables_monitored"] = sum(1 for t in m.tables.values() if t.adapter_key == "desktop")
+        out["worker_limit"] = m.limiter.limit
+        return out
+
+    @app.get("/api/desktop/profiles")
+    async def desktop_profiles(request: Request) -> list[dict]:
+        return await asyncio.to_thread(_desktop(request).list_profiles)
+
+    @app.post("/api/desktop/snapshot")
+    async def desktop_snapshot(request: Request, body: DesktopSnapshotRequest) -> dict:
+        adapter = _desktop(request)
+        _require_capture(request, adapter)
+        try:
+            return await asyncio.to_thread(adapter.snapshot, body.monitor, max_width=body.max_width, fmt=body.format)
+        except KeyError:
+            raise HTTPException(404, f"monitor {body.monitor} not found")
+        except Exception as exc:
+            raise HTTPException(503, f"screen capture failed: {type(exc).__name__}: {exc}")
+
+    @app.get("/api/desktop/tables")
+    async def desktop_tables(request: Request) -> dict:
+        adapter = _desktop(request)
+        return {"tables": adapter.tables_view(_state(request).manager), "config_path": str(adapter.config_path),
+                "config_error": adapter.config_error}
+
+    @app.put("/api/desktop/tables")
+    async def desktop_tables_put(request: Request, body: Any = Body(...)) -> dict:
+        from ..providers.desktop import DesktopTableConfig
+
+        adapter = _desktop(request)
+        if not adapter.enabled:
+            raise HTTPException(403, f"desktop tables cannot be changed: {adapter.blocker or 'provider disabled'}")
+        body = _require_object(body)
+        items = body.get("tables")
+        if not isinstance(items, list):
+            raise HTTPException(422, [{"loc": ["body", "tables"], "msg": "tables must be a list", "type": "list_type"}])
+        tables = []
+        for i, item in enumerate(items):
+            try:
+                tables.append(DesktopTableConfig.model_validate(item))
+            except ValidationError as exc:
+                raise HTTPException(422, [{**e, "loc": ["body", "tables", i, *e.get("loc", ())]} for e in _errors(exc)])
+        errors, warnings = await asyncio.to_thread(adapter.validate, tables)
+        if errors:
+            raise HTTPException(422, [{"loc": ["body", "tables"], "msg": e, "type": "desktop_table"} for e in errors])
+        diff = await adapter.apply_tables(tables, _state(request).manager)
+        return {"tables": adapter.tables_view(_state(request).manager), "warnings": warnings, "applied": diff,
+                "config_path": str(adapter.config_path)}
+
+    @app.post("/api/desktop/tables/{table_id}/preview")
+    async def desktop_preview(table_id: str, request: Request, body: Any = Body(None)) -> dict:
+        adapter = _desktop(request)
+        _require_capture(request, adapter)
+        body = {} if body is None else _require_object(body)
+        try:
+            max_width = int(body.pop("max_width", 1280))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "max_width must be an integer")
+        max_width = min(max(max_width, 160), 3840)
+        override = {k: v for k, v in body.items() if k in ("monitor", "region", "profile", "name")} or None
+        if override is None and table_id not in adapter.tables:
+            raise HTTPException(404, f"unknown desktop table {table_id!r}")
+        try:
+            return await asyncio.to_thread(adapter.preview, table_id, override, max_width=max_width)
+        except ValidationError as exc:
+            raise HTTPException(422, _errors(exc))
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, str(exc))
+        except Exception as exc:
+            raise HTTPException(503, f"screen capture failed: {type(exc).__name__}: {exc}")
+
     dist = settings.resolved_frontend_dist()
 
     @app.get("/{path:path}", include_in_schema=False)

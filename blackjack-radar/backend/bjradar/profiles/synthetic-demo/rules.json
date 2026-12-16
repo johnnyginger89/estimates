@@ -1,0 +1,20 @@
+{
+  "decks": 6,
+  "dealer_hits_soft17": false,
+  "blackjack_payout": 1.5,
+  "double_on": "any2",
+  "double_after_split": true,
+  "max_split_hands": 2,
+  "resplit_aces": false,
+  "hit_split_aces": false,
+  "surrender": "none",
+  "hole_card": "peek",
+  "insurance_offered": true,
+  "penetration": null,
+  "shuffle_method": "shoe",
+  "rules_confirmed": true,
+  "variations": [
+    "Synthetic demo table: rules are those of the synthetic renderer, confirmed by construction."
+  ],
+  "unsupported_variations": []
+}

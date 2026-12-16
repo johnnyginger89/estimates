@@ -6,6 +6,7 @@
 * :mod:`.replay` - JSONL replay + :class:`EventRecorder`
 * :mod:`.structured_feed` - generic authorised JSON feed (WebSocket / HTTP polling)
 * :mod:`.screen` - vision on a page the user is authorised to observe
+* :mod:`.desktop` - vision on regions of the user's own screen (read-only screenshots)
 * :mod:`.pragmatic`, :mod:`.evolution`, :mod:`.playtech` - disabled (documented blocker)
 """
 
@@ -67,6 +68,7 @@ def build_registry(settings, *, sim_speed: Optional[float] = None, include_dedup
     Adapters that are not selected are still registered (listed as disabled with a reason)
     so the UI can show every provider and why it is or is not active.
     """
+    from .desktop import DesktopAdapter
     from .evolution import EvolutionAdapter
     from .playtech import PlaytechAdapter
     from .pragmatic import PragmaticPlayAdapter
@@ -118,6 +120,16 @@ def build_registry(settings, *, sim_speed: Optional[float] = None, include_dedup
             layout_path=settings.screen_layout,
             templates_path=settings.screen_templates,
             rules_json=settings.screen_rules,
+        )
+    )
+    reg.register(
+        DesktopAdapter(
+            config_path=settings.resolved_desktop_config(),
+            authorized=settings.desktop_authorized,
+            fps=settings.desktop_fps,
+            fake=settings.desktop_fake,
+            profiles_dir=settings.resolved_desktop_profiles_dir(),
+            max_tables=settings.desktop_max_tables,
         )
     )
     reg.register(PragmaticPlayAdapter())

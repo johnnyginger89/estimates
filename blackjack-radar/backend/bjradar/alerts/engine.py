@@ -129,6 +129,10 @@ class AlertEngine:
             # (and never send its original casino link).
             self.suppressed += 1
             return None
+        if row.get("uncalibrated"):
+            # read with an uncalibrated recognition profile: its cards (and so its count) are unverified
+            self.suppressed += 1
+            return None
         if not self._cooldown_ok(table_id, kind):
             self.suppressed += 1
             return None

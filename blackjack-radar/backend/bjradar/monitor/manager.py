@@ -360,6 +360,41 @@ class TableManager:
             self._start_worker(st)
         return True
 
+    async def remove_table(self, table_id: str, reason: str = "removed") -> bool:
+        """Stop monitoring one table at run time (other tables are not touched).
+
+        Its worker is cancelled, an open paper bet is voided, pending persistence is flushed for it and
+        subscribers get a fresh snapshot. Re-adding the same ``table_id`` later starts a new count
+        (incomplete until the next confirmed shoe)."""
+        st = self.tables.get(table_id)
+        if st is None:
+            return False
+        st.monitor_state = "stopped"
+        task = st.task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._void_paper(st, f"table removed before the round end ({reason})")
+        self._collect(st, cards=True, force_table=True)
+        self.tables.pop(table_id, None)
+        if self._by_pkey.get(st.canonical_key) == table_id:
+            del self._by_pkey[st.canonical_key]
+        for k, v in list(self.merged.items()):
+            if v == table_id:
+                del self.merged[k]
+        log.info("table %s removed (%s)", table_id, reason)
+        self._broadcast({"type": "snapshot", "tables": self.rows()})
+        return True
+
+    def replace_descriptor(self, table_id: str, desc: TableDescriptor) -> bool:
+        """Metadata update of a running table (e.g. a new display name); the count restarts only if the
+        shoe description (decks / shuffle method) changed."""
+        st = self.tables.get(table_id)
+        if st is None:
+            return False
+        self._update_descriptor(st, desc)
+        return True
+
     def _start_worker(self, st: TableState) -> None:
         st.task = asyncio.get_running_loop().create_task(self._worker(st), name=f"bjr-table-{st.table_id}")
 
@@ -579,6 +614,7 @@ class TableManager:
             "is_simulated": d.is_simulated,
             "source": d.source.value,
             "is_replay": is_replay(d),
+            "uncalibrated": d.uncalibrated,
             "currency": d.currency,
             "count": st.tracker.snapshot().to_dict(),
         }
@@ -807,6 +843,8 @@ class TableManager:
             "source": desc.source.value,
             "is_replay": is_replay(desc),
             "source_lag_s": lag,
+            "profile": desc.profile,
+            "uncalibrated": desc.uncalibrated,
         }
         self.rows_computed += 1
         self.row_time_s += time.perf_counter() - t0

@@ -1,0 +1,6 @@
+{
+  "name": "Synthetic demo table",
+  "calibrated": true,
+  "notes": "Matches the synthetic table renderer (bjradar.recognition.synth) used by the tests, the vision simulator and the BJR_DESKTOP_FAKE=synthetic fake screen. It does not match any real casino game: using it on a real casino window gives wrong or no detections.",
+  "recommended_min_width": 1200
+}

@@ -1,0 +1,20 @@
+{
+  "decks": 8,
+  "dealer_hits_soft17": false,
+  "blackjack_payout": 1.5,
+  "double_on": "any2",
+  "double_after_split": true,
+  "max_split_hands": 2,
+  "resplit_aces": false,
+  "hit_split_aces": false,
+  "surrender": "none",
+  "hole_card": "peek",
+  "insurance_offered": true,
+  "penetration": null,
+  "shuffle_method": "unknown",
+  "rules_confirmed": false,
+  "variations": [
+    "Placeholder: not confirmed. Read the game's rules panel and confirm every rule before setting rules_confirmed."
+  ],
+  "unsupported_variations": []
+}

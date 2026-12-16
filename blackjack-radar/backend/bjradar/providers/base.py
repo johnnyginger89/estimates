@@ -75,6 +75,12 @@ class TableDescriptor(BaseModel):
     source: EventSource = EventSource.STRUCTURED
     #: free-form notes shown in the table detail (e.g. validation status of a vision source)
     notes: list[str] = Field(default_factory=list)
+    #: recognition profile (desktop watcher) - ``None`` for other sources
+    profile: Optional[str] = None
+    #: the table is read with a profile that was never calibrated on real recordings: its rows get no
+    #: advantage, no recommendation and no alerts (``rules unconfirmed`` is not enough: an uncalibrated
+    #: profile may misread cards even with known rules)
+    uncalibrated: bool = False
 
     model_config = {"use_enum_values": False}
 

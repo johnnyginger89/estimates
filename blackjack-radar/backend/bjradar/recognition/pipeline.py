@@ -20,6 +20,13 @@
    de-duplicated :mod:`bjradar.core.events` (regions a moved camera cuts off are
    passed as ``hidden``).
 
+Banner events that arrive while the tracker has an open capture gap (the table has
+not been seen for a while) are followed by a repeated ``ConnectionLost``: a new
+shoe confirmed by a banner clears the core's issues, but cards of that shoe may be
+dealt unseen until the table is in view again (``FrameTracker.reassert_gap``; the
+tracker also invalidates again after the next round end or start, where the core
+may confirm the shoe later).
+
 The returned events can be applied directly to a
 :class:`~bjradar.core.shoe.ShoeTracker` (all carry ``source=VISION``).
 """
@@ -109,6 +116,10 @@ class VisionPipeline:
                                                                  ShuffleEvidenceKind.ANNOUNCEMENT)
                    for e in banner_events):
                 self.tracker.forget_burn_cards()
+            if banner_events:
+                # shuffle evidence may confirm a new shoe (the core then forgets the old shoe's issues):
+                # while the tracker cannot see the table the new shoe is not observed either
+                events.extend(self.tracker.reassert_gap(ts))
         reg = self.registration.register(frame)
         self.last_view = reg
         card_h = self.layout.card_height_px(H)

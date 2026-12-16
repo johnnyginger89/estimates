@@ -540,12 +540,75 @@ def test_a_hand_that_hit_is_live_under_any_rules():
 
 
 # ------------------------------------------------------------------ fans (P5, K1)
-def test_gap_in_a_fan_reports_the_card_in_between_missed():
+def _learn_fan(f: Feed, rounds: int = 2) -> list[str]:
+    """Regular rounds (fan step 0.5 card widths) that teach the tracker the table's fan step."""
     x3, y3 = seat_xy(3)
-    step = 0.5 * W
+    truth = []
+    for r in range(rounds):
+        ranks = ["2", "3", "7", "4", "5", "6", "8"] if r % 2 == 0 else ["9", "T", "A", "J", "Q", "K", "9"]
+        _round(f, [det(x3, y3, ranks[0]), det(X5, Y5, ranks[1]), det(DX, DY, ranks[2]), det(x3 + 32, y3, ranks[3]),
+                   det(X5 + 32, Y5, ranks[4]), det(x3 + 64, y3, ranks[5]), det(X5 + 64, Y5, ranks[6])])
+        truth += ranks
+    return truth
+
+
+@pytest.mark.parametrize("gap", [2.0, 1.85])
+def test_gap_in_a_fan_reports_the_card_in_between_missed(gap):
+    # P5: a gap of about two fan steps between neighbouring cards of a hand (the table's fan step learned
+    # from its hands)
+    x3, y3 = seat_xy(3)
     f = Feed()
-    _round(f, [det(x3, y3, "2"), det(DX, DY, "6"), det(x3 + step, y3, "3"), det(x3 + 3 * step, y3, "4")])
+    _learn_fan(f)
+    _round(f, [det(x3, y3, "K"), det(DX, DY, "6"), det(x3 + 32, y3, "3"), det(x3 + 32 * (1 + gap), y3, "4")])
     assert [(m.seat, m.position) for m in kinds(f.events, CardMissed)] == [(3, 3)]
+    assert f.snap().status is CountStatus.INVALID
+
+
+def test_dealer_gap_is_checked_against_the_players_fan_step_until_the_dealer_has_its_own():
+    # ``fan_step_min_samples`` (fallback): one round taught 8 player gaps but only 2 dealer gaps; the
+    # dealer's next hand has a gap of two dealer fan steps (a card never seen): reported missed
+    x3, y3 = seat_xy(3)
+    f = Feed()
+    _round(f, [det(x3, y3, "2"), det(X5, Y5, "3"), det(DX, DY, "7"), det(x3 + 32, y3, "4"), det(X5 + 32, Y5, "5"),
+               det(x3 + 64, y3, "6"), det(X5 + 64, Y5, "2"), det(x3 + 96, y3, "3"), det(X5 + 96, Y5, "2"),
+               det(x3 + 128, y3, "A"), det(X5 + 128, Y5, "A"), det(DX + 35, DY, "Q"), det(DX + 70, DY, "K")])
+    assert not kinds(f.events, CardMissed)
+    _round(f, [det(x3, y3, "T"), det(DX, DY, "2"), det(x3 + 32, y3, "9"), det(DX + 35, DY, "3"), det(DX + 105, DY, "4")])
+    assert [(m.seat, m.position) for m in kinds(f.events, CardMissed)] == [("dealer", 3)]
+
+
+def test_fan_gap_check_waits_for_the_tables_fan_step():
+    # ``fan_step_min_samples``: before enough gaps were measured there is no reference fan step (a hand's
+    # own smaller gap is none: placement varies) - nothing is reported
+    x3, y3 = seat_xy(3)
+    f = Feed()
+    _round(f, [det(x3, y3, "2"), det(X5, Y5, "9"), det(DX, DY, "6"), det(x3 + 20, y3, "3"), det(X5 + 36, Y5, "K"),
+               det(x3 + 82, y3, "4")])
+    assert_exact_valid(f, ["2", "9", "6", "3", "K", "4"])
+
+
+def test_first_uneven_hand_has_no_fan_step_of_its_own():
+    # N3 / ``fan_step_min_samples``: the first hand of the session lands 20 / 20 / 40 px apart (placement
+    # varies): three gaps are no reference fan step (their median - or the hand's smallest gap - would make
+    # the 40 px gap "two fan steps"): nothing is reported
+    x3, y3 = seat_xy(3)
+    f = Feed()
+    _round(f, [det(x3, y3, "2"), det(DX, DY, "9"), det(x3 + 20, y3, "3"), det(x3 + 40, y3, "4"), det(x3 + 80, y3, "6")])
+    assert_exact_valid(f, ["2", "9", "3", "4", "6"])
+
+
+def test_placement_variance_is_not_a_fan_gap():
+    # N3 over-correction guard: every card lands up to ~0.19 card widths off its spot, so a 3-card hand's
+    # gaps are 20 / 44 px or 24 / 56 px (2.2 / 2.3 times its smaller one, 1.4 / 1.75 fan steps) - the
+    # reference is the table's fan step (32 px), never the hand's own smaller gap
+    x3, y3 = seat_xy(3)
+    f = Feed()
+    truth = _learn_fan(f)
+    for (g1, g2), ranks in zip(((20, 44), (24, 56), (40, 22)), ("2634A8", "K5793Q", "4T2685")):
+        _round(f, [det(x3, y3, ranks[0]), det(DX, DY, ranks[1]), det(x3 + g1, y3, ranks[2]), det(x3 + g1 + g2, y3, ranks[3]),
+                   det(X5, Y5, ranks[4]), det(X5 + g2, Y5, ranks[5])])
+        truth += list(ranks)
+    assert_exact_valid(f, truth)
 
 
 def test_fan_gaps_are_measured_within_one_frame():
@@ -597,11 +660,12 @@ def test_reported_card_misdetected_off_its_place_briefly_is_not_suspect():
 
 
 def test_uneven_fan_steps_are_not_a_gap():
-    # over-correction guard (``fan_gap_ratio``): steps of 0.4 / 0.65 / 0.45 card widths (ratio < 1.7)
+    # over-correction guard (``fan_gap_ratio``): steps of 0.4 / 0.65 / 0.45 card widths (< 1.8 fan steps)
     x3, y3 = seat_xy(3)
     f = Feed()
-    _round(f, [det(x3, y3, "2"), det(DX, DY, "6"), det(x3 + 26, y3, "3"), det(x3 + 68, y3, "4"), det(x3 + 97, y3, "5")])
-    assert_exact_valid(f, ["2", "6", "3", "4", "5"])
+    truth = _learn_fan(f)
+    _round(f, [det(x3, y3, "K"), det(DX, DY, "6"), det(x3 + 26, y3, "3"), det(x3 + 68, y3, "4"), det(x3 + 97, y3, "5")])
+    assert_exact_valid(f, truth + ["K", "6", "3", "4", "5"])
 
 
 def test_card_jumping_along_the_fan_alone_invalidates():
@@ -691,9 +755,11 @@ def test_tight_fan_below_detector_resolution_is_never_a_silent_count(fan):
 
 
 # ------------------------------------------------------------------ camera registration (P1)
-def _affine(img: np.ndarray, s: float = 1.0, dx: float = 0.0, dy: float = 0.0) -> np.ndarray:
+def _affine(img: np.ndarray, s: float = 1.0, dx: float = 0.0, dy: float = 0.0, dark: bool = False) -> np.ndarray:
     h, w = img.shape[:2]
     m = np.float32([[s, 0, (1 - s) * w / 2 + dx], [0, s, (1 - s) * h / 2 + dy]])
+    if dark:
+        return cv2.warpAffine(img, m, (w, h), borderMode=cv2.BORDER_CONSTANT, borderValue=(30, 30, 30))
     return cv2.warpAffine(img, m, (w, h), borderMode=cv2.BORDER_REPLICATE)
 
 
@@ -730,7 +796,7 @@ def test_registration_of_a_view_showing_little_of_the_table_is_lost():
     reg = CameraRegistration(default_layout())
     reg.learn_initial(render_table(MID, opts, frame_index=0))
     # a pan that leaves most dealer / seat regions outside the frame (``max_hidden_frac``)
-    r = reg.register(_affine(render_table(MID, opts, frame_index=1), 1.0, -700.0, 0.0))
+    r = reg.register(_affine(render_table(MID, opts, frame_index=1), 1.0, -800.0, 0.0))
     assert r.status == "lost" and len(r.hidden) > 4
     # a close-up is not the table even when moves are accepted at any response (``min_response``)
     weak = CameraRegistration(default_layout(), RegistrationConfig(moved_min_response=0.0, moved_confirm_response=0.0))
@@ -748,7 +814,7 @@ def test_weak_registration_needs_a_second_frame():
     for i in range(1, 12):
         reg.register(render_table(MID, opts, frame_index=i))
     first = reg.register(_affine(render_table(MID, opts, frame_index=20), 1.0, 0.0, 12.0))
-    assert first.response < reg.config.moved_confirm_response and first.status == "lost"
+    assert first.status == "lost"  # weak phase correlation and an unconfirmed ECC recovery alike
     second = reg.register(_affine(render_table(MID, opts, frame_index=21), 1.0, 0.0, 12.0))
     assert second.status == "moved"
     assert reg.register(_affine(render_table(MID, opts, frame_index=22), 1.0, 60.0, 25.0)).status in ("lost", "moved")
@@ -796,3 +862,500 @@ def test_camera_panning_away_is_not_an_empty_table(v):
     frames += [_affine(render_table(TableVisualState(), opts, frame_index=25 + i), 1.0, v[0] * 8, v[1] * 8) for i in range(6)]
     c, _ = _run_frames(frames)
     assert c.snapshot().status is CountStatus.INVALID
+
+
+# ------------------------------------------------------------------ round 2: hole-card reveal (N4)
+def _hole_round(f: Feed, reveal: Detection, after: Optional[list] = None, hidden_frames: int = 0) -> None:
+    """Dealer 9 up + hole card face down; seat 3 [T, 8] stands; the hole card is turned over (``reveal``,
+    face up, possibly off its face-down spot) after ``hidden_frames`` frames without it; ``after``: more
+    dealer cards; then the table clears."""
+    x3, y3 = seat_xy(3)
+    up, hole = det(DX, DY, "9"), det(DX + 35, DY, None, conf=0.95, face_up=False)
+    seat = [det(x3, y3, "T"), det(x3 + 32, y3, "8")]
+    f.run([seat[:1]] * 4 + [[up] + seat[:1]] * 4 + [[up] + seat] * 4 + [[up, hole] + seat] * 4)
+    f.run([[up] + seat] * hidden_frames)
+    f.run([[up, reveal] + seat] * 6)
+    for n in range(1, len(after or []) + 1):
+        f.run([[up, reveal] + seat + after[:n]] * 4)
+    f.run([[]] * 6)
+
+
+@pytest.mark.parametrize("dx,dy", [(-12.0, 0.0), (-8.0, 4.0), (12.0, 0.0), (14.0, 0.0), (16.0, 0.0), (24.0, 0.0),
+                                   (30.0, 0.0), (12.0, 12.0)])
+def test_hole_card_revealed_off_its_spot_takes_over_its_slot(dx, dy):
+    # N4: the turned hole card lands a few px off its face-down spot: it is the hole card (its rank is
+    # reported on the hole card's slot), not a new card plus a hole card turned over unseen; no fan jump
+    f = Feed(rules=rules())
+    _hole_round(f, det(DX + 35 + dx, DY + dy, "8"))
+    obs = [e for e in kinds(f.events, CardObserved) if e.seat == "dealer"]
+    assert [(e.position, e.rank) for e in obs] == [(0, "9"), (1, None), (1, "8")]
+    assert_exact_valid(f, ["9", "T", "8", "8"])
+
+
+def test_hole_card_revealed_off_its_spot_then_a_draw_stays_exact():
+    f = Feed(rules=rules())
+    _hole_round(f, det(DX + 35 + 20, DY, "5"), after=[det(DX + 35 + 20 + 35, DY, "4")])
+    assert_exact_valid(f, ["9", "T", "8", "5", "4"])
+
+
+def test_card_next_to_a_vanished_hole_card_is_not_taken_for_it():
+    # ``reveal_max_frac``: the dealer's hand covers the hole card (it is turned over unseen and stays
+    # covered) while the next card lands one dealer fan step (0.55 card widths) to its right: that card
+    # is never the hole card - the hole card's rank was never seen, the count must not be VALID
+    f = Feed(rules=rules())
+    _hole_round(f, det(DX + 35 + 35, DY, "4"))
+    obs = [e for e in kinds(f.events, CardObserved) if e.seat == "dealer"]
+    assert (1, "4") not in [(e.position, e.rank) for e in obs]
+    assert f.snap().status is CountStatus.INVALID
+
+
+def test_card_appearing_long_after_the_hole_card_vanished_is_not_taken_for_it():
+    # ``reveal_frames``: the hole card was not seen for 6 frames before a face-up card appeared near its
+    # spot - not a reveal seen as it happened (another card may have been put there meanwhile)
+    # (28 px off, beyond the tracking radius; the card reads 8: dealer 17 - only the reveal rule decides)
+    f = Feed(rules=rules())
+    _hole_round(f, det(DX + 35 + 28, DY, "8"), hidden_frames=6)
+    obs = [e for e in kinds(f.events, CardObserved) if e.seat == "dealer"]
+    assert (1, "8") not in [(e.position, e.rank) for e in obs]
+    assert f.snap().status is CountStatus.INVALID
+
+
+def test_hole_card_reveal_is_preferred_over_a_same_value_card_nearer():
+    # a reveal link is preferred over a same-value link: the dealer's hand covers the up card (9) while
+    # it turns the hole card over; the revealed 9 lands between them, nearer the up card's spot (23 px)
+    # than the hole card's (27 px) - it is the hole card (the up card is seen again later)
+    x3, y3 = seat_xy(3)
+    up, hole = det(DX, DY, "9"), det(DX + 50, DY, None, conf=0.95, face_up=False)
+    seat = [det(x3, y3, "T"), det(x3 + 32, y3, "8")]
+    reveal = det(DX + 23, DY, "9")
+    f = Feed(rules=rules())
+    f.run([seat[:1]] * 4 + [[up] + seat[:1]] * 4 + [[up] + seat] * 4 + [[up, hole] + seat] * 4)
+    f.run([[reveal] + seat] * 4 + [[up, reveal] + seat] * 6 + [[]] * 6)
+    obs = [e for e in kinds(f.events, CardObserved) if e.seat == "dealer"]
+    assert [(e.position, e.rank) for e in obs] == [(0, "9"), (1, None), (1, "9")]
+    assert_exact_valid(f, ["9", "T", "8", "9"])
+
+
+def test_hole_card_seen_again_next_to_the_new_card_makes_it_a_card():
+    # the face-down card is detected again while the face-up card is there: two cards (the face-up one is
+    # reported - late - as a new card)
+    x3, y3 = seat_xy(3)
+    up, hole = det(DX, DY, "9"), det(DX + 35, DY, None, conf=0.95, face_up=False)
+    seat = [det(x3, y3, "T"), det(x3 + 32, y3, "8")]
+    new = det(DX + 60, DY, "4")
+    f = Feed()
+    f.run([seat[:1]] * 4 + [[up] + seat[:1]] * 4 + [[up] + seat] * 4 + [[up, hole] + seat] * 4)
+    f.run([[up, new] + seat] * 2 + [[up, hole, new] + seat] * 6 + [[]] * 6)
+    obs = [e for e in kinds(f.events, CardObserved) if e.seat == "dealer"]
+    assert (2, "4") in [(e.position, e.rank) for e in obs]
+    assert f.snap().cards_counted == 4
+
+
+# ------------------------------------------------------------------ round 2: ghosts match ranks (N5)
+def test_new_round_with_tens_of_other_ranks_on_the_old_spots_is_a_new_round():
+    # N5: the ended round's first cards were Q / K / J (seat 2, seat 5, dealer); the next round, dealt in
+    # order one card per 4 frames, puts T / Q / K there - the same values (ten) but other ranks: a new round
+    old = [det(X2, Y2, "Q"), det(X5, Y5, "K"), det(DX, DY, "J"), det(X2 + 32, Y2, "4"), det(X5 + 32, Y5, "2")]
+    new = [det(X2, Y2, "T"), det(X5, Y5, "Q"), det(DX, DY, "K"), det(X2 + 32, Y2, "9"), det(X5 + 32, Y5, "7")]
+    f = Feed()
+    _round(f, old)
+    _round(f, new)
+    assert len(kinds(f.events, RoundStarted)) == 2
+    assert_exact_valid(f, ["Q", "K", "J", "4", "2", "T", "Q", "K", "9", "7"])
+
+
+def test_ghosts_with_their_ranks_still_resume():
+    # the same three cards (ranks) back on their spots: the ended round, seen again
+    old = [det(X2, Y2, "Q"), det(X5, Y5, "K"), det(DX, DY, "J"), det(X2 + 32, Y2, "4"), det(X5 + 32, Y5, "2")]
+    f = Feed()
+    _round(f, old)
+    _round(f, old)
+    assert len(kinds(f.events, RoundStarted)) == 1
+    assert_invalid(f, truth=["Q", "K", "J", "4", "2"])
+
+
+# ------------------------------------------------------------------ round 2: covered card (FI-DISPLACED)
+def test_card_passed_over_by_a_hand_is_not_suspect():
+    # a dealer's hand passes over a reported card: for 4 frames the detector sees a partial card off its
+    # place without its value, then the card is seen in place with its value again - not a covered card
+    x3, y3 = seat_xy(3)
+    f = Feed()
+    f.run([[det(DX, DY, "9"), det(x3, y3, "7")]] * 6)
+    f.run([[det(DX, DY, "9"), det(x3 + 14, y3 + 10, None, conf=0.05)]] * 4)
+    f.run([[det(DX, DY, "9"), det(x3, y3, "7")]] * 6 + [[]] * 6)
+    assert_exact_valid(f, ["9", "7"])
+
+
+# ------------------------------------------------------------------ round 2: moved-card links (MUT-LINK-*)
+def test_two_same_value_covers_at_different_offsets_are_not_a_slid_hand():
+    # a slid hand moves its cards by one offset (``link_rigid``): two cards of seat 5 vanish while two
+    # cards of the same values appear at two different offsets - possibly two new cards on top of them
+    # (truth: 7 cards) or the hand rearranged (5): never VALID with 5 cards
+    f = Feed()
+    new = OLD[:3] + [det(X5 + 30, Y5 - 5, "3"), det(X5 + 32 - 28, Y5 + 22, "2")]
+    f.run([OLD] * 6 + [new] * 8 + [[]] * 6)
+    s = f.snap()
+    assert s.status is CountStatus.INVALID
+
+
+def test_moved_card_original_reappearing_reports_the_new_card():
+    # ``both seen at once``: the original reappears while the linked card is there - the linked card is a
+    # card of its own and is reported (late) as a counted card, not missed
+    f = Feed()
+    near = det(DX + 40, DY, "5")
+    f.run([OLD] * 6 + [[near] + OLD[1:]] * 2 + [OLD + [near]] * 6 + [[]] * 6)
+    assert not [m for m in kinds(f.events, CardMissed)]
+    assert f.snap().cards_counted == 6
+    assert sum(1 for e in kinds(f.events, CardObserved) if e.seat == "dealer" and e.rank == "5") == 2
+
+
+def test_linked_card_reading_another_value_is_counted_while_the_original_stays_covered():
+    # ``another value`` (the link is dropped): the vanished dealer card stays covered; the card next to its
+    # spot first reads nothing, then an 8 - it is counted at once (not held as the moved original)
+    f = Feed()
+    near_unread = det(DX + 40, DY, None, conf=0.05)
+    near = det(DX + 40, DY, "8")
+    f.run([OLD] * 6 + [[near_unread] + OLD[1:]] * 2 + [[near] + OLD[1:]] * 8)
+    assert sum(1 for e in kinds(f.events, CardObserved) if e.rank == "8") == 1
+
+
+def test_linked_card_reading_another_value_is_a_new_card():
+    # ``another value``: a card next to the vanished dealer card first reads nothing, then another value: a
+    # new card (counted), not the moved original
+    f = Feed()
+    near_unread = det(DX + 40, DY, None, conf=0.05)
+    near = det(DX + 40, DY, "8")
+    f.run([OLD] * 6 + [[near_unread] + OLD[1:]] * 2 + [[near] + OLD[1:]] * 6 + [OLD + [near]] * 6 + [[]] * 6)
+    assert sum(1 for e in kinds(f.events, CardObserved) if e.rank == "8") == 1
+    assert not kinds(f.events, CardMissed)
+
+
+# ------------------------------------------------------------------ round 2: registration recovery (N1, N2)
+def _rot(img: np.ndarray, deg: float, s: float = 1.0) -> np.ndarray:
+    h, w = img.shape[:2]
+    return cv2.warpAffine(img, cv2.getRotationMatrix2D((w / 2, h / 2), deg, s), (w, h), borderMode=cv2.BORDER_REFLECT)
+
+
+def _reg(noise: str = "medium", seed: int = 1) -> tuple[CameraRegistration, object]:
+    opts = preset(noise, seed=seed)
+    reg = CameraRegistration(default_layout())
+    reg.learn_initial(render_table(MID, opts, frame_index=0))
+    for i in range(1, 6):
+        reg.register(render_table(MID, opts, frame_index=i))
+    return reg, opts
+
+
+@pytest.mark.parametrize("deg,s", [(3.0, 1.0), (6.0, 1.0), (-4.0, 1.0), (0.0, 0.75), (2.0, 0.85)])
+def test_registration_recovers_a_knocked_camera(deg, s):
+    # N2: a rotation / a zoom outside the phase correlation's scale search is registered by ECC (two
+    # agreeing frames - the first is held back), then followed; the mapping is accurate
+    reg, opts = _reg()
+    rs = [reg.register(_rot(render_table(MID, opts, frame_index=10 + i), deg, s)) for i in range(5)]
+    assert rs[0].status == "lost" and all(r.status == "moved" for r in rs[2:]), rs
+    M = cv2.getRotationMatrix2D((800, 450), deg, s)
+    for p in [(300.0, 650.0), (1000.0, 650.0), (700.0, 120.0)]:
+        ex = (M[0, 0] * p[0] + M[0, 1] * p[1] + M[0, 2], M[1, 0] * p[0] + M[1, 1] * p[1] + M[1, 2])
+        got = rs[-1].to_frame(*p)
+        assert abs(got[0] - ex[0]) < 6 and abs(got[1] - ex[1]) < 6, (p, ex, got)
+
+
+def test_registration_recovery_rejects_other_scenes():
+    # ``recover_min_cc``: a close-up of the felt / an upside-down view / a blank frame register nowhere,
+    # however many frames they last
+    reg, opts = _reg()
+    img = render_table(MID, opts, frame_index=9)
+    for view in (cv2.resize(img[0:450, 400:1200], (1600, 900)), cv2.resize(img[300:750, 200:1000], (1600, 900)),
+                 img[::-1].copy()):
+        assert [reg.register(view).status for _ in range(3)] == ["lost"] * 3
+    # a 4x close-up of a card on the felt: ECC finds a weak optimum (correlation ~0.1 - 0.3), never the table
+    closeup = cv2.resize(img[480:720, 1000:1400], (1600, 900))
+    reg, _ = _reg()
+    assert [reg.register(closeup).status for _ in range(4)] == ["lost"] * 4
+
+
+def test_registration_recovery_runs_again_after_a_long_cut():
+    # ``lost_retry_every``: after a long camera cut the table comes back knocked to a rotation - it is
+    # registered again within a few frames
+    reg, opts = _reg()
+    img = render_table(MID, opts, frame_index=9)
+    for _ in range(12):
+        reg.register(cv2.resize(img[0:450, 400:1200], (1600, 900)))
+    rs = [reg.register(_rot(render_table(MID, opts, frame_index=20 + i), 3.0)).status for i in range(7)]
+    assert rs[-1] == "moved", rs
+    # the frame after the first that proposes the transform confirms it (no wait for the next retry)
+    first = rs.index("moved")
+    assert reg._lost_streak == 0 and first <= 4, rs
+
+
+def test_recovered_transform_is_confirmed_by_the_next_frame():
+    # after a long cut, the first frame that finds the table (a retry frame) proposes the transform; the
+    # very next frame confirms it - a cut of 12 frames plus the zoomed view's wait stays a short gap
+    reg, opts = _reg()
+    img = render_table(MID, opts, frame_index=9)
+    for _ in range(14):  # lost streak 14: the 2nd zoomed frame is a retry frame by the schedule, the 3rd not
+        reg.register(cv2.resize(img[0:450, 400:1200], (1600, 900)))
+    zoomed = [_affine(render_table(MID, opts, frame_index=20 + i), 0.75) for i in range(4)]
+    rs = [reg.register(z).status for z in zoomed]
+    assert reg.config.lost_retry_every == 3 and rs[:3] == ["lost", "lost", "moved"], rs
+
+
+def test_registration_recovery_takes_the_best_optimum():
+    # the periodic felt (seat circles) gives ECC local optima a seat apart: recovery from a wrong coarse
+    # estimate (one seat off) and the identity keeps the better one - the table
+    reg, opts = _reg()
+    from bjradar.recognition.view import ViewRegistration
+    frame = _rot(render_table(MID, opts, frame_index=12), 3.0)
+    feat, keep = reg._features(frame)
+    wrong = ViewRegistration("lost", 1.0, -205.0, 5.0, 0.2)
+    r = reg._recover(feat, keep, 1600, 900, wrong, None)
+    M = cv2.getRotationMatrix2D((800, 450), 3.0, 1.0)
+    got, ex = r.to_frame(700.0, 650.0), (M[0, 0] * 700 + M[0, 1] * 650 + M[0, 2], M[1, 0] * 700 + M[1, 1] * 650 + M[1, 2])
+    assert abs(got[0] - ex[0]) < 6 and abs(got[1] - ex[1]) < 6
+
+
+def test_registration_recovery_prefers_the_coarse_estimate_when_it_is_better():
+    # a 120 px pan: ECC from the identity stops in a worse optimum (about 13 px off, correlation ~0.6);
+    # from the coarse estimate it finds the table (~0.9) - the best correlation wins, not the first
+    from bjradar.recognition.view import ViewRegistration
+    reg, opts = _reg()
+    frame = _affine(render_table(MID, opts, frame_index=50), 1.0, 120.0, 0.0)
+    feat, _ = reg._features(frame)
+    r = reg._best_ecc(feat, [np.array([[1.0, 0.0, 115.0], [0.0, 1.0, 3.0]])])
+    got = r.to_frame(700.0, 650.0)
+    assert abs(got[0] - 820.0) < 3 and abs(got[1] - 650.0) < 3, got
+
+
+def test_weak_phase_correlation_peak_is_not_a_move():
+    # ``moved_min_response``: an overlay covers 70% of the frame, the visible rest is panned 60 px - the
+    # phase correlation's peak is weak (~0.22): not a move (the frame does not show the table)
+    for noise, seed in (("clean", 1), ("medium", 2)):
+        reg, opts = _reg(noise, seed)
+        sts = []
+        for i in range(6):
+            im = _affine(render_table(MID, opts, frame_index=40 + i), 1.0, 60.0, 0.0)
+            im[:, :1120] = (90, 90, 90)
+            sts.append(reg.register(im).status)
+        assert sts == ["lost"] * 6, (noise, seed, sts)
+
+
+def test_followed_view_stuck_in_a_wrong_optimum_is_corrected():
+    # ``recheck_every``: a followed view that sits in a local optimum (one seat off) is replaced by the
+    # clearly better transform found from the identity
+    reg, opts = _reg()
+    from bjradar.recognition.view import ViewRegistration
+    reg._track = ViewRegistration("moved", 1.0, -205.0, 5.0, 0.6)
+    st = [reg.register(_rot(render_table(MID, opts, frame_index=20 + i), 3.0)) for i in range(12)]
+    M = cv2.getRotationMatrix2D((800, 450), 3.0, 1.0)
+    got = st[-1].to_frame(700.0, 650.0)
+    assert st[-1].status == "moved" and abs(got[0] - (M[0, 0] * 700 + M[0, 1] * 650 + M[0, 2])) < 6
+
+
+def test_rotated_transform_is_not_still():
+    # ``still_rotation_deg``: an ECC transform rotated by 1 degree (12 px at the table's edge) is a move
+    from bjradar.recognition.view import ViewRegistration
+    reg, _ = _reg()
+    for deg, still in ((0.2, True), (1.0, False)):
+        M = cv2.getRotationMatrix2D((800, 450), deg, 1.0).astype(np.float64)
+        assert reg._is_still(M) is still
+
+
+@pytest.mark.parametrize("dx,hidden", [(10.0, False), (20.0, False), (40.0, True)])
+def test_region_reaching_the_frame_edge_is_in_view_after_a_small_pan(dx, hidden):
+    # ``hidden_margin_frac``: seat 7's region reaches the frame edge, cards do not: a pan of 10 - 20 px
+    # leaves every card zone in view; 40 px cuts seat 7's card zone (a card there may be cut)
+    from bjradar.recognition.view import ViewRegistration
+    reg = CameraRegistration(default_layout())
+    v = ViewRegistration("moved", 1.0, dx, 0.0, 0.9)
+    assert (("seat", 7) in reg._hidden(v, 1600, 900)) is hidden
+
+
+def test_camera_knocked_mid_round_keeps_counting():
+    # N2 at pipeline level: a 3 degree knock mid round - the view is recovered at once, the round's cards
+    # keep their identity and the hit dealt in the knocked view is counted: VALID and exact
+    opts = preset("clean", seed=1)
+    seats = {2: [HandVisual(["6c", "4d"])], 5: [HandVisual(["3s", "2h", "Kd"])]}
+    hit = TableVisualState(dealer=["5h", None], seats=seats)
+    up = TableVisualState(dealer=["5h", "Qd"], seats=seats)
+    draw = TableVisualState(dealer=["5h", "Qd", "2c"], seats=seats)
+    frames = [render_table(TableVisualState(), opts, frame_index=i) for i in range(3)]
+    frames += [render_table(MID, opts, frame_index=3 + i) for i in range(6)]
+    k = 9
+    for st, n in ((MID, 6), (hit, 6), (up, 6), (draw, 6), (TableVisualState(), 6)):
+        frames += [_rot(render_table(st, opts, frame_index=k + i), 3.0) for i in range(n)]
+        k += n
+    c, evs = _run_frames(frames)
+    s = c.snapshot()
+    truth = ["5", "6", "4", "3", "2", "K", "Q", "2"]
+    assert s.status is CountStatus.VALID, [getattr(e, "reason", "") for e in kinds(evs, ConnectionLost, CardMissed)]
+    assert s.cards_counted == len(truth) and s.running_count == hilo_running_count(truth)
+
+
+@pytest.mark.parametrize("zoom,dark", [(0.9, False), (0.95, False), (0.85, True)])
+def test_zoom_mid_round_is_registered_and_stays_valid(zoom, dark):
+    # MUT-REG-PIPE: the pipeline maps a registered zoom back into the layout's coordinates - the round's
+    # cards keep their identity without the camera-move fallback: VALID and exact. ``dark``: the zoomed-out
+    # view shows the dark room around the table, which the fixed-region felt check does not recognise -
+    # a registered view is the table (the felt check is not applied to it)
+    opts = preset("clean", seed=1)
+    seats = {2: [HandVisual(["6c", "4d"])], 5: [HandVisual(["3s", "2h", "Kd"])]}
+    frames = [render_table(TableVisualState(), opts, frame_index=i) for i in range(3)]
+    frames += [render_table(MID, opts, frame_index=3 + i) for i in range(6)]
+    k = 9
+    for st in (MID, TableVisualState(dealer=["5h", None], seats=seats), TableVisualState(dealer=["5h", "Qd"], seats=seats),
+               TableVisualState(dealer=["5h", "Qd", "2c"], seats=seats), TableVisualState()):
+        frames += [_affine(render_table(st, opts, frame_index=k + i), zoom, dark=dark) for i in range(6)]
+        k += 6
+    c, evs = _run_frames(frames)
+    s = c.snapshot()
+    truth = ["5", "6", "4", "3", "2", "K", "Q", "2"]
+    assert s.status is CountStatus.VALID, [getattr(e, "reason", "") for e in kinds(evs, ConnectionLost, CardMissed)]
+    assert s.cards_counted == len(truth) and s.running_count == hilo_running_count(truth)
+
+
+def test_unregistrable_felt_view_never_ends_a_round():
+    # MUT-REG-PIPE (``reg.ok``): a felt-coloured close-up passes the felt check but is not the table
+    # (registration lost) and shows no card: it is a view gap - no RoundEnded while it lasts
+    opts = preset("clean", seed=1)
+    frames = [render_table(TableVisualState(), opts, frame_index=i) for i in range(3)]
+    frames += [render_table(MID, opts, frame_index=3 + i) for i in range(6)]
+    img = render_table(MID, opts, frame_index=9)
+    closeup = cv2.resize(img[0:360, 0:640], (1600, 900))
+    frames += [closeup] * 12
+    pipe = VisionPipeline("t1", use_tesseract=False)
+    ends = []
+    for i, fr in enumerate(frames):
+        ends += kinds(pipe.process_frame(fr, i * 0.5), RoundEnded)
+    assert not ends
+    assert pipe.last_view.status == "lost" and not pipe.last_detections
+    assert pipe.view_check.check(closeup, [])  # the felt check alone takes it for the empty table
+
+
+def test_new_shoe_announced_while_the_table_is_not_in_view_is_not_valid():
+    # N1: the camera loses the table (capture gap), a banner then confirms a new shoe (the core forgets
+    # the old shoe's issues): while the table is not seen the new shoe cannot be counted - not VALID
+    from bjradar.core.events import ShuffleEvidence, ShuffleEvidenceKind
+    opts = preset("clean", seed=1)
+    pipe = VisionPipeline("t1", use_tesseract=False)
+    c = ShoeTracker("t1", rules(), joined_at_shoe_start=True)
+    frames = [render_table(TableVisualState(), opts, frame_index=i) for i in range(3)]
+    frames += [render_table(MID, opts, frame_index=3 + i) for i in range(6)]
+    frames += [render_table(TableVisualState(), opts, frame_index=9 + i) for i in range(6)]
+    black = np.zeros_like(frames[0])
+    frames += [black] * 24
+    real = pipe.banner_detector.process
+
+    def fake(frame, ts, table_id):
+        out = real(frame, ts, table_id)
+        if ts == 36 * 0.5:  # the gap opened at frame 30 (16 frames without the table while idle)
+            out = out + [ShuffleEvidence(table_id=table_id, ts=ts, kind=ShuffleEvidenceKind.NEW_SHOE_INDICATOR,
+                                         confidence=0.99, detail="test")]
+        return out
+    pipe.banner_detector.process = fake
+    statuses = []
+    for i, fr in enumerate(frames):
+        for e in pipe.process_frame(fr, i * 0.5):
+            c.apply(e)
+        statuses.append(c.snapshot().status)
+    assert c.shoe_record.number == 2 and c.shoe_record.confirmed_start  # the new shoe was confirmed
+    assert all(st is not CountStatus.VALID for st in statuses[36:])
+
+
+def test_reassert_gap_only_while_a_gap_is_open():
+    f = Feed()
+    f.run([OLD] * 6)
+    assert f.tr.reassert_gap(10.0) == []
+    f.run([None] * 6)
+    assert [type(e) for e in f.tr.reassert_gap(10.0)] == [ConnectionLost]
+    f.run([OLD] * 2)
+    assert f.tr.reassert_gap(10.0) == []
+
+
+# ------------------------------------------------------------------ round 2: shift / burst fallbacks (MUT-SHIFT-BURST)
+def test_three_card_hand_slid_in_one_frame_is_not_a_view_event():
+    # the burst rule needs known cards in two regions: a three-card hand slid within its seat (three
+    # "new" cards in one frame, one offset, same values) is a slid hand - VALID and exact
+    hand = [det(X5, Y5, "3"), det(X5 + 32, Y5, "2"), det(X5 + 64, Y5, "4")]
+    slid = [det(d.corner[0] + 26, d.corner[1] + 6, d.rank) for d in hand]
+    f = Feed()
+    f.run([OLD[:3] + hand] * 6 + [OLD[:3] + slid] * 8 + [[]] * 6)
+    assert len(kinds(f.events, CardObserved)) == 6
+    assert_exact_valid(f, ["5", "6", "4", "3", "2", "4"])
+
+
+def test_unregistered_camera_move_of_two_cards_keeps_their_identity():
+    # ``shift_min_cards``: a round with two cards (dealer, seat 2) seen again 110 px away (an unregistered
+    # camera move, beyond the link radius): the same two cards - never counted twice
+    two = [det(DX, DY, "5"), det(X2, Y2, "6")]
+    moved = [det(d.corner[0] + 110, d.corner[1], d.rank) for d in two]
+    f = Feed()
+    f.run([two] * 6 + [moved] * 8 + [[]] * 6)
+    assert_invalid(f, truth=["5", "6"])
+
+
+def test_unregistered_camera_move_seen_over_two_frames_keeps_identity():
+    # ``ghost_burst_frames``: the moved cards are detected over two frames (one, then the others): all of
+    # them keep their identity
+    moved = [det(d.corner[0] + 110, d.corner[1] + 10, d.rank) for d in OLD]
+    f = Feed()
+    f.run([OLD] * 6 + [moved[:1]] + [moved] * 8 + [[]] * 6)
+    assert_invalid(f, truth=OLD_TRUTH)
+
+
+def test_cards_seen_before_the_others_vanished_are_not_a_camera_move():
+    # ``ghost_burst_frames``: the shift fallback only pairs cards that appeared in the last frames - a
+    # dealer 9 and a seat-2 7 were on the table (unreadable) for 3 frames before the round's reported cards
+    # (a 9 and a 7, one fan step to their left) were covered: they are two more cards, not the covered
+    # ones seen at an offset
+    c1u, c2u = det(DX + 35, DY, None, conf=0.05), det(X2 + 32, Y2, None, conf=0.05)
+    c1, c2 = det(DX + 35, DY, "9"), det(X2 + 32, Y2, "7")
+    d, s = det(DX, DY, "9"), det(X2, Y2, "7")
+    f = Feed()
+    f.run([[s]] * 4 + [[s, d]] * 4 + [[s, d, c1u, c2u]] * 3 + [[c1, c2]] * 6)
+    assert sorted(e.rank for e in kinds(f.events, CardObserved)) == ["7", "7", "9", "9"]
+    assert not [e for e in kinds(f.events, ConnectionLost) if "jumped" in e.reason]
+
+
+def test_zoomed_out_empty_table_is_in_view():
+    # MUT-REG-PIPE (moved views skip the fixed-region felt check): between rounds the camera zooms out to
+    # show the dark room around the table; the empty table is registered (not a view gap) and the next
+    # round, dealt in the new framing, is counted: VALID and exact
+    opts = preset("clean", seed=1)
+    seats = {2: [HandVisual(["6c", "4d"])], 5: [HandVisual(["3s", "2h"])]}
+    empty = TableVisualState()
+    frames = [render_table(empty, opts, frame_index=i) for i in range(3)]
+    frames += [render_table(MID, opts, frame_index=3 + i) for i in range(6)]
+    frames += [render_table(empty, opts, frame_index=9 + i) for i in range(6)]
+    k = 15
+    for st, n in ((empty, 24), (TableVisualState(dealer=["7h", None], seats=seats), 6), (empty, 6)):
+        frames += [_affine(render_table(st, opts, frame_index=k + i), 0.85, dark=True) for i in range(n)]
+        k += n
+    c, evs = _run_frames(frames)
+    s = c.snapshot()
+    truth = ["5", "6", "4", "3", "2", "7", "6", "4", "3", "2"]
+    assert s.status is CountStatus.VALID, [getattr(e, "reason", "") for e in kinds(evs, ConnectionLost, CardMissed)]
+    assert s.cards_counted == len(truth) and s.running_count == hilo_running_count(truth)
+
+
+def test_new_shoe_confirmed_after_a_gap_with_a_round_open_is_not_valid():
+    # N1 (round open): the camera loses the table before the round's cards are collected; a banner
+    # announces the new shoe while the table is not in view (the core waits for the round to end); the
+    # table comes back during the new shoe's first round - its first cards were dealt unseen: the new
+    # shoe, confirmed at the next round end / start, must not read VALID
+    from bjradar.core.events import ShuffleEvidence, ShuffleEvidenceKind
+    f = Feed()
+    f.run(returning([0, 1, 2, 3, 4], 4))
+    f.run([None] * 20)
+    f.events += [ShuffleEvidence(table_id="t1", ts=f.ts, kind=ShuffleEvidenceKind.NEW_SHOE_INDICATOR,
+                                 confidence=0.99, detail="test")]
+    f.events += f.tr.reassert_gap(f.ts)
+    f.run([None] * 10)
+    # back in the new shoe's first round: two of its cards are on the table, then more, then it ends
+    new = [det(X2, Y2, "K"), det(X5, Y5, "Q"), det(DX, DY, "9"), det(X2 + 32, Y2, "8"), det(X5 + 32, Y5, "7")]
+    f.run([new[2:4]] * 6 + [new[2:]] * 6 + [[]] * 8)
+    f.run(returning([0, 1, 2], 4, dets=[det(X2, Y2, "5"), det(X5, Y5, "6"), det(DX, DY, "4")]) + [[]] * 8)
+    c = ShoeTracker("t1", rules(), joined_at_shoe_start=True)
+    for e in f.events:
+        c.apply(e)
+    s = c.snapshot()
+    assert s.shoe_number == 2
+    assert s.status is not CountStatus.VALID

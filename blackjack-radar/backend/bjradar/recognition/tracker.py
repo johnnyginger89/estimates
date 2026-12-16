@@ -41,16 +41,21 @@ The tracker is what makes vision safe for counting:
   felt-coloured close-up - not cleared; the cards keep their identity).
 * **Identity before counting.** A card is a new card only when nothing else can
   explain it; otherwise it is held back (and in doubt the count is invalidated):
-  cards on the spots of the last ended round with their values (``ghost_*``), a
-  same-value card next to a vanished card of its seat (``link_max_frac``),
+  cards on the spots of the last ended round with their values and ranks
+  (``ghost_*``), a same-value card next to a vanished card of its seat
+  (``link_max_frac``; a face-up card right where a face-down card just vanished
+  is that card turned over, ``reveal_*``),
   three or more cards appearing in one frame (``burst_min_cards``: a view event,
   dealers place cards one at a time), reported cards seen at one common offset
   (an unregistered camera move). The pipeline registers camera pans / zooms
   (:mod:`.view`) and passes the regions that are out of view as ``hidden``: a
   partial view invalidates the round (cards may be dealt there unseen) but does
-  not stop rounds from ending.
+  not stop rounds from ending. Shuffle evidence during a gap: :meth:`FrameTracker.reassert_gap`
+  re-reports the gap, and the first round end (or start) after it invalidates
+  again (the core forgets a gap when it confirms a new shoe, possibly only then).
 * **Blackjack structure at the round end.** A one-card player hand, a fan with a
-  gap of about two fan steps, a hole card that must have been turned over but was
+  gap of about two fan steps (of the table's fan step: the layout's, or the median
+  of the gaps measured so far), a hole card that must have been turned over but was
   never read face up, a card displaced without its value (a covered card): the
   lost card is reported missed; a hit after a bust (and, rules known, a dealer
   draw after standing) cannot exist: the count is invalidated (``structure_checks``,
@@ -168,6 +173,9 @@ class TrackerConfig:
     #: again with only pending cards was hidden: invalidated, nothing reported.
     ghost_confirm_cards: int = 2
     ghost_match_cards: int = 3
+    #: a card matches its ghost only with the ghost's rank (a returning card keeps it); the same value
+    #: with another rank (four ranks are worth ten) is neutral - neither a match nor a refutation
+    ghost_match_rank: bool = True
     #: frames within which new cards count as "appearing together" (camera-move fallback)
     ghost_burst_frames: int = 2
     #: reported cards of the current round that are not detected while new cards with the same values
@@ -187,6 +195,13 @@ class TrackerConfig:
     #: same value looks the same). A link still unresolved when the round ends is dropped if it is
     #: within ``duplicate_corner_frac`` of the original (a stray duplicate), otherwise reported missed.
     link_max_frac: float = 1.5
+    #: a reported face-down card that is no longer detected, with a new face-up card within
+    #: ``reveal_max_frac`` card widths of it in its seat / the dealer area that appeared at most
+    #: ``reveal_frames`` frames after it was last seen, was turned over (the reveal moves a card): the new
+    #: card is linked to it and, read stably while the face-down card stays away, takes over its slot
+    #: (its rank is reported there). If the face-down card is seen again meanwhile they are two cards.
+    reveal_max_frac: float = 0.5
+    reveal_frames: int = 3
     # ---- view events ----
     #: ``burst_min_cards`` or more new cards first detected in one frame that follows a frame showing
     #: the table are a view event, not dealing (a dealer places cards one at a time): cards matching
@@ -206,12 +221,18 @@ class TrackerConfig:
     #: are skipped while ``rules`` is None.
     structure_checks: bool = True
     rules: Optional[TableRules] = None
-    #: fan-gap check: inside one hand (3+ cards, one hand group) a gap between neighbouring index
-    #: corners (measured within one frame: camera jitter moves the whole hand) of ``fan_gap_ratio``
-    #: times the hand's typical fan step (up to ``fan_gap_max_ratio``) means a card in between was
-    #: never seen: reported missed. 0 disables.
-    fan_gap_ratio: float = 1.7
+    #: fan-gap check: inside one hand (one hand group) a gap between neighbouring index corners
+    #: (measured within one frame: camera jitter moves the whole hand) of ``fan_gap_ratio`` times the
+    #: table's fan step (up to ``fan_gap_max_ratio``) means a card in between was never seen: reported
+    #: missed. The fan step is the layout's ``fan_offset_rel`` or else the median of the neighbouring
+    #: gaps of the table's hands (dealer and players separately; the last ``fan_step_samples``), once
+    #: ``fan_step_min_samples`` were measured (until then, of the dealer's and players' gaps together:
+    #: their steps differ by ~10%, far less than the ratio) - never one hand's own gaps (placement
+    #: varies by several px per card: a 3-card hand's smaller gap is no reference). 0 disables.
+    fan_gap_ratio: float = 1.8
     fan_gap_max_ratio: float = 2.6
+    fan_step_min_samples: int = 8
+    fan_step_samples: int = 200
     #: a reported card with a read value whose detections stay more than ``anchor_move_frac`` card widths
     #: away from its confirmed position for ``displaced_frames`` consecutive frames without reading its value
     #: is probably covered, and the detection is another card (a fan tighter than the detector can
@@ -281,6 +302,7 @@ class _Track:
     link: Optional["_Track"] = None
     link_frame: int = 0
     link_rigid: bool = False
+    link_reveal: bool = False  # the link is a face-down card that may have been turned over (``reveal_*``)
 
     @property
     def reported(self) -> bool:
@@ -350,6 +372,7 @@ class FrameTracker:
         self._dts: deque = deque(maxlen=32)  # recent frame intervals (typical frame period)
         self._blind = 0  # consecutive frames that did not show the table
         self._gap_open = False  # ConnectionLost emitted, ConnectionRestored pending
+        self._shoe_gap = False  # shuffle evidence arrived during a gap: the next round end / start re-invalidates
         # reported tracks of the round that just ended (to recognise a hidden - not cleared - table)
         self._ghosts: list[_Track] = []
         self._ghost_round: Optional[str] = None
@@ -359,6 +382,8 @@ class FrameTracker:
         self._resumed = False  # the current round was resumed by returning ghosts (its RoundEnded was sent)
         self._released: list[_Track] = []  # pending tracks released by a new round (decided when it starts)
         self._partial = 0  # consecutive frames with part of the table out of view
+        # neighbouring fan gaps (card widths) measured in the table's hands, per region kind (fan step)
+        self._fan_gaps: dict[str, deque] = {}
         self._partial_invalidated = False  # the current round was invalidated for a partial view
 
     # ------------------------------------------------------------------ public API
@@ -380,6 +405,19 @@ class FrameTracker:
         self._tracks = [t for t in self._tracks if t.region != "burn"]
         self._burn_pos = 0
 
+    def reassert_gap(self, ts: Optional[float] = None) -> list:
+        """While a capture gap is open (``ConnectionLost`` sent, the table not seen since), repeat the
+        ``ConnectionLost`` - e.g. after shuffle evidence that may start a new shoe in the core, which
+        forgets the old shoe's issues: the new shoe is not being observed either. Empty otherwise."""
+        if not self._gap_open:
+            return []
+        ts = time.time() if ts is None else float(ts)
+        # the core may confirm the new shoe only later (at the next round end / start, once the open
+        # round is over): the cards of the new shoe dealt during the gap are unseen then too
+        self._shoe_gap = True
+        return [ConnectionLost(table_id=self.table_id, ts=ts, source=EventSource.VISION,
+                               reason="vision: the table is still not in view")]
+
     def process(self, detections: Sequence[Detection], ts: Optional[float] = None,
                 frame_shape: Optional[tuple[int, ...]] = None, *, view_ok: bool = True,
                 hidden: Collection = ()) -> list:
@@ -394,6 +432,23 @@ class FrameTracker:
         while cards are on the table invalidates the count once per round (cards could be dealt there
         unseen), and so does a round end (empty regions in view) while part of the table is hidden.
         """
+        events = self._process(detections, ts, frame_shape, view_ok=view_ok, hidden=hidden)
+        if self._shoe_gap and not self._gap_open:
+            # shuffle evidence arrived while the table was not in view (``reassert_gap``) and a round was
+            # open: the core confirms the new shoe at the next round end (or start) and forgets the gap -
+            # re-invalidate right after it (the new shoe's cards dealt in the gap were unseen)
+            out: list = []
+            for e in events:
+                out.append(e)
+                if self._shoe_gap and isinstance(e, (RoundEnded, RoundStarted)):
+                    out.extend(self._invalidate(e.ts, "vision: a new shoe may have started while the table "
+                                                      "was not in view"))
+                    self._shoe_gap = False
+            events = out
+        return events
+
+    def _process(self, detections: Sequence[Detection], ts: Optional[float],
+                 frame_shape: Optional[tuple[int, ...]], *, view_ok: bool, hidden: Collection) -> list:
         ts = time.time() if ts is None else float(ts)
         shape = frame_shape or self.frame_shape
         if shape is None:
@@ -630,14 +685,29 @@ class FrameTracker:
             return None
         return "rank", Counter(vals).most_common(1)[0][0]
 
+    def _reading_rank(self, t: _Track, a: Optional[Assignment]) -> Optional[str]:
+        """Majority rank of the track's readable frames (this frame's detection included), if any."""
+        ranks = [o.rank for o in t.obs if o.kind == "rank" and o.rank]
+        if a is not None:
+            d = a.detection
+            if d.face_up and d.rank is not None and d.confidence >= self.config.vote_min_confidence:
+                ranks.append(d.rank)
+        return Counter(ranks).most_common(1)[0][0] if ranks else None
+
     def _ghost_value_match(self, t: _Track, g: _Track, a: Optional[Assignment]) -> Optional[bool]:
-        """Does unreported track ``t`` show ghost ``g``'s value? True / False (confidently another) / None."""
+        """Does unreported track ``t`` show ghost ``g``'s card? True (its rank) / False (confidently another
+        value) / None. A returning card keeps its rank: the same value with another rank (a ten after a
+        king) is no evidence either way (``ghost_match_rank``)."""
         r = self._reading(t, a)
         conf = self._confident_value(t, a)
         if g.emitted_value is not None:
             if conf is not None and conf != g.emitted_value:
                 return False
             if r is not None and r[0] == "rank" and r[1] == g.emitted_value:
+                if self.config.ghost_match_rank and g.emitted_rank:
+                    rk = self._reading_rank(t, a)
+                    if rk is not None and rk != g.emitted_rank:
+                        return None
                 return True
             return None
         if g.emitted_down:  # a face-down ghost (hole card never revealed): any value may be it turned over
@@ -827,7 +897,8 @@ class FrameTracker:
         the table) was not dealt in front of the camera: the new cards that are known cards seen at a
         common offset (reported cards of the round that are not detected any more / the ghosts of the
         ended round, same seat and value, two or more seats / the dealer area) keep their identity and
-        the count is invalidated; unmatched new cards during a round while reported cards of the round
+        the count is invalidated (the known cards of one hand alone at a common offset are a hand slid
+        within its seat: left to the links, :meth:`_check_links`, and not part of the burst); unmatched new cards during a round while reported cards of the round
         (in view) are no longer detected at their places (e.g. the round's cards seen again through a
         camera move that was not registered) are counted and invalidate the count too. While every
         reported card in view is still detected where it was (the cards of a pair being split excepted:
@@ -849,8 +920,16 @@ class FrameTracker:
         moved = [o for o in olds if not self._split_candidate(o)]
         pairs, shift = self._fit_offset(news, olds + ghosts, matched, cfg.ghost_confirm_cards)
         cw = max(1.0, min(news[0].det.card_size))
-        if pairs and (math.hypot(*shift) > cfg.link_max_frac * cw or len({(o.region, o.seat) for _, o in pairs}) < 2):
-            pairs = []  # a far offset is registered by the pipeline; one hand alone is a link
+        if pairs and math.hypot(*shift) > cfg.link_max_frac * cw:
+            pairs = []  # a far offset is registered by the pipeline
+        if pairs and len({(o.region, o.seat) for _, o in pairs}) < 2 and not any(o in ghosts for _, o in pairs):
+            # one hand alone moved by one offset: a hand slid (its links follow it), not a view event
+            slid, slid_old = {n.tid for n, _ in pairs}, {o.tid for _, o in pairs}
+            news = [n for n in news if n.tid not in slid]
+            moved = [o for o in moved if o.tid not in slid_old]
+            pairs = []
+            if len(news) < cfg.burst_min_cards:
+                return None
         if pairs and any(o in ghosts for _, o in pairs) and self._refutes_ghosts(news, matched, shift):
             pairs = []
         if pairs:
@@ -985,8 +1064,8 @@ class FrameTracker:
     def _stray(self, t: _Track) -> bool:
         """A linked track whose index corner lies within ``duplicate_corner_frac`` of its original's."""
         o = t.link
-        if o is None:
-            return False
+        if o is None or t.link_reveal:
+            return False  # (a face-up card where a face-down one lay is the turned card, or another card)
         ref = o.anchor if o.anchor is not None else o.det
         d = t.anchor if t.anchor is not None else t.det
         cw = max(1.0, min(ref.card_size))
@@ -1014,17 +1093,20 @@ class FrameTracker:
             for o in absent:
                 if o.tid in linked or (o.region, o.seat) != (n.region, n.seat) or ref(o).orientation != d.orientation:
                     continue
-                if r is not None:
-                    if r[0] == "rank" and o.emitted_value != r[1]:
-                        continue
-                    if r[0] == "down" and not (o.emitted_down and o.emitted_value is None):
-                        continue
                 cw = max(1.0, min(d.card_size))
                 dist = math.hypot(d.corner[0] - ref(o).corner[0], d.corner[1] - ref(o).corner[1])
-                if dist <= cfg.link_max_frac * cw and (best is None or dist < best[0]):
-                    best = (dist, o)
+                face_down = o.emitted_down and o.emitted_value is None
+                reveal = (face_down and d.face_up and dist <= cfg.reveal_max_frac * cw
+                          and o.last_frame >= self._frame - cfg.reveal_frames)
+                if r is not None and not reveal:
+                    if r[0] == "rank" and o.emitted_value != r[1]:
+                        continue
+                    if r[0] == "down" and not face_down:
+                        continue
+                if dist <= cfg.link_max_frac * cw and (best is None or (not reveal, dist) < (not best[2], best[0])):
+                    best = (dist, o, reveal)
             if best is not None:
-                n.link, n.link_frame = best[1], self._frame
+                n.link, n.link_frame, n.link_reveal = best[1], self._frame, best[2]
                 linked.add(best[1].tid)
                 created.append(n)
         # several cards of one seat moving together by one offset: a hand slid / a stack pushed
@@ -1052,7 +1134,7 @@ class FrameTracker:
                 n.coexisted.add(o.tid)
                 continue
             conf = self._confident_value(n, matched.get(n.tid))
-            if conf is not None and conf != o.emitted_value:
+            if conf is not None and conf != o.emitted_value and not n.link_reveal:
                 n.link = None  # another value: a new card
                 continue
             if o.tid in matched or o.last_frame >= n.link_frame or n.held_since is not None:
@@ -1060,11 +1142,18 @@ class FrameTracker:
             ready = (o.emitted_value is not None and n.val_streak_value == o.emitted_value
                      and n.val_streak >= cfg.stable_frames - 1 and conf == o.emitted_value) or \
                     (o.emitted_value is None and o.emitted_down and n.down_streak >= cfg.stable_frames - 1)
-            if not ready or n.tid not in matched:
+            reveal = (n.link_reveal and o.emitted_value is None and n.val_streak >= cfg.stable_frames - 1
+                      and conf is not None and conf == n.val_streak_value)
+            if not (ready or reveal) or n.tid not in matched:
                 continue
             self._adopt(n, o, matched)
             n.link = None
-            if not n.link_rigid:
+            if reveal:
+                # the face-down card turned over: its readings so far are the revealed card's
+                o.obs.extend(n.obs)
+                o.val_streak, o.val_streak_value, o.down_streak = n.val_streak, n.val_streak_value, 0
+                o.faceup_unresolved = 0
+            elif not n.link_rigid:
                 reason = reason or "vision: a card moved (it was not seen while it moved: it could be another card)"
         return reason
 
@@ -1266,6 +1355,8 @@ class FrameTracker:
             far = d.orientation != t.anchor.orientation or math.hypot(
                 d.corner[0] - t.anchor.corner[0], d.corner[1] - t.anchor.corner[1]) > cfg.anchor_move_frac * max(1.0, min(d.card_size))
             t.displaced_run = t.displaced_run + 1 if far and not consistent else 0
+            if consistent and not far:
+                t.displaced_max = 0  # seen in place with its value again: it was passed over (a hand), not covered
             t.displaced_max = max(t.displaced_max, t.displaced_run)
 
     def _move_anchor(self, t: _Track, d: Detection) -> None:
@@ -1276,7 +1367,8 @@ class FrameTracker:
             return ref is not None and ref.orientation == d.orientation and \
                 math.hypot(d.corner[0] - ref.corner[0], d.corner[1] - ref.corner[1]) <= lim
 
-        if near(t.anchor):
+        if near(t.anchor) or (t.anchor is not None and t.anchor.face_up != d.face_up):
+            # (a face-down card turned over lands a little off its place: the reveal re-anchors it)
             t.anchor, t.anchor_frame = d, self._frame
             t.anchor_candidate = None
         elif near(t.anchor_candidate):
@@ -1636,9 +1728,10 @@ class FrameTracker:
                                      seat=key[1], hand=key[2], position=pos, reason=why))
 
         # fan gaps: a hand whose neighbouring index corners are about two fan steps apart lost a card
+        hand_gaps: list[tuple[tuple, list[float], float]] = []
         for key, hs in hands.items():
             port = [t for t in hs if t.det.orientation != "landscape"]
-            if len(port) < 3 or len({t.group for t in port}) != 1:
+            if len(port) < 2 or len({t.group for t in port}) != 1:
                 continue
             port.sort(key=lambda t: (t.anchor or t.det).corner[0])
             # the gaps are measured within one frame (camera jitter moves the whole hand between frames;
@@ -1652,15 +1745,26 @@ class FrameTracker:
                 xs = [(t.anchor or t.det).corner[0] for t in port]
                 gaps = [b - a for a, b in zip(xs, xs[1:])]
             cw = max(1.0, min(port[0].det.card_size))
-            if cfg.fan_gap_ratio > 0:
-                step = statistics.median(gaps) if len(gaps) >= 3 else min(gaps)
-                fan = getattr(self.layout, "fan_offset_rel", None)
-                if fan:
-                    step = float(fan) * cw
-                if step < 0.1 * cw:
-                    continue
-                if any(cfg.fan_gap_ratio * step <= g <= cfg.fan_gap_max_ratio * step for g in gaps):
-                    missed(key, "a gap in the fanned hand: a card in between was never seen")
+            hand_gaps.append((key, gaps, cw))
+            pool = self._fan_gaps.setdefault(key[0], deque(maxlen=max(1, cfg.fan_step_samples)))
+            pool.extend(g / cw for g in gaps)
+        for key, gaps, cw in hand_gaps:
+            if cfg.fan_gap_ratio <= 0:
+                break
+            fan = getattr(self.layout, "fan_offset_rel", None)
+            pool = self._fan_gaps.get(key[0], ())
+            if fan:
+                step = float(fan) * cw
+            elif len(pool) >= cfg.fan_step_min_samples:
+                step = statistics.median(pool) * cw
+            elif sum(len(p) for p in self._fan_gaps.values()) >= cfg.fan_step_min_samples:
+                step = statistics.median([g for p in self._fan_gaps.values() for g in p]) * cw
+            else:
+                continue  # no reference fan step yet
+            if step < 0.1 * cw:
+                continue
+            if any(cfg.fan_gap_ratio * step <= g <= cfg.fan_gap_max_ratio * step for g in gaps):
+                missed(key, "a gap in the fanned hand: a card in between was never seen")
         # a reported card persistently seen displaced without its value: another card covers it
         if cfg.displaced_frames > 0:
             for key, hs in hands.items():

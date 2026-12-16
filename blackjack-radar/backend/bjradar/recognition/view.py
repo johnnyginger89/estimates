@@ -42,6 +42,19 @@ downscaled gradient images (a coarse scale search, then a fine one). The result
   ``moved_confirm_response``), or a move that cuts off most of the table: the
   frame does not show the table - it can never end a round (a view gap);
 * ``"unknown"`` - no reference yet / registration disabled: treated as still.
+
+Phase correlation is blind to rotation and searches a limited scale range. A
+frame it loses is then registered by ECC (an affine fit maximising the
+correlation of the gradient images, ``recover``): from the coarse estimate and
+from the identity, the best correlation of at least ``recover_min_cc`` wins (the
+periodic felt has local optima a seat apart); a transform away from the canonical
+framing must be found again in the next frame. A registered move is then
+followed frame to frame by ECC from the previous transform, with a periodic
+recheck from the identity (``recheck_every``). A region counts as out of view
+(``hidden``) when less than ``min_visible_frac`` of its card zone (the region
+less ``hidden_margin_frac`` card widths) is inside the frame. After a few lost
+frames the scale search and the recovery only run on every
+``lost_retry_every``-th frame (speed).
 """
 
 from __future__ import annotations
@@ -226,14 +239,44 @@ class RegistrationConfig:
     #: update at ``ref_rate`` with frames registered as still (masked pixels keep their old value)
     ref_frames: int = 12
     ref_rate: float = 0.05
-    #: a dealer / seat region is "in view" when at least this fraction of it lies inside the frame
+    #: a dealer / seat region is "in view" when at least this fraction of its card zone lies inside the frame;
+    #: the card zone is the region less ``hidden_margin_frac`` card widths on every side (a region may reach
+    #: the frame edge, cards stay inside the frame: a card at the zone's edge is cut by at most that much)
     min_visible_frac: float = 0.97
+    hidden_margin_frac: float = 0.25
     #: ECC (affine) refinement of a pan / zoom (sub-pixel; also picks up a small rotation)
     refine: bool = True
     refine_iterations: int = 50
     refine_min_cc: float = 0.5
     #: the refinement may move no frame corner further than this from the coarse estimate (pixels)
     refine_max_change_px: float = 40.0
+    #: recovery of views the phase correlation cannot register (a camera knocked to a small rotation, a zoom
+    #: outside the scale search, a permanent re-framing): direct ECC (affine, half then full resolution) on
+    #: the gradient images from the best coarse estimate and the identity. The table reaches an ECC
+    #: correlation of >= 0.66 under heavy noise (rotations up to ~6 degrees, zooms 0.75 - 1.3), close-ups /
+    #: other scenes <= 0.25. A recovered transform away from the canonical framing is used only when two
+    #: consecutive frames agree on it (``confirm_px``), like a weak move; a moved view is then followed
+    #: frame to frame by ECC from its last transform (it must stay within ``confirm_px`` of it)
+    recover: bool = True
+    recover_min_cc: float = 0.5
+    recover_iterations: int = 40
+    #: plausible camera transforms only: zoom range, rotation (degrees) and anisotropy (singular value ratio)
+    recover_min_scale: float = 0.6
+    recover_max_scale: float = 1.7
+    recover_max_rotation_deg: float = 15.0
+    recover_max_anisotropy: float = 1.25
+    #: an ECC transform with a rotation below this (degrees), the frame centre moved at most
+    #: ``still_shift_px`` and the zoom within ``still_scale`` of 1 is "still"
+    still_rotation_deg: float = 0.4
+    #: after ``lost_backoff_frames`` consecutive lost frames the scale search and the recovery run on every
+    #: ``lost_retry_every``-th frame only (an unregistrable scene - a camera cut - costs little; speed),
+    #: and on the frame after one that proposed a transform (which needs that frame to confirm it)
+    lost_backoff_frames: int = 4
+    lost_retry_every: int = 3
+    #: every ``recheck_every``-th frame of a followed view, ECC from the identity too: a transform with a
+    #: correlation ``recheck_margin`` higher (another optimum) replaces the followed one (once confirmed)
+    recheck_every: int = 8
+    recheck_margin: float = 0.05
 
 
 @dataclass
@@ -286,6 +329,13 @@ class ViewRegistration:
                 f"resp={self.response:.2f}, hidden={sorted(map(str, self.hidden))})")
 
 
+def _bounds(reg: ViewRegistration, x0: float, y0: float, x1: float, y1: float) -> tuple[float, float, float, float]:
+    """Axis-aligned bounds, in the frame, of the canonical rectangle ``(x0, y0) - (x1, y1)``."""
+    pts = [reg.to_frame(x, y) for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def to_canonical(dets: Sequence[Detection], reg: ViewRegistration) -> list[Detection]:
     """Map frame detections into canonical (layout) coordinates (identity unless ``reg`` moved)."""
     if not reg.moved:
@@ -314,6 +364,12 @@ class CameraRegistration:
         self._hann: Optional[np.ndarray] = None
         self._shape: Optional[tuple[int, int]] = None
         self._candidate: Optional[ViewRegistration] = None  # last frame's weak move (``moved_confirm_response``)
+        self._fresh_candidate = False  # the last frame proposed ``_candidate``
+        self._track: Optional[ViewRegistration] = None  # last frame's accepted move (followed by ECC)
+        self._lost_streak = 0
+        self._tracked = 0
+        self._ref_half: Optional[np.ndarray] = None
+        self._shape_px: tuple[int, int] = (1, 1)
         self.last = ViewRegistration()
 
     @property
@@ -323,7 +379,10 @@ class CameraRegistration:
     def reset(self) -> None:
         self._num = self._den = self._ref = None
         self._n_ref = 0
-        self._candidate = None
+        self._candidate = self._track = None
+        self._fresh_candidate = False
+        self._ref_half = None
+        self._lost_streak = 0
         self.last = ViewRegistration()
 
     # ------------------------------------------------------------------ features
@@ -367,7 +426,11 @@ class CameraRegistration:
 
     # ------------------------------------------------------------------ public
     def register(self, frame: np.ndarray) -> ViewRegistration:
-        """Register ``frame`` against the table reference (no reference yet: ``"unknown"``)."""
+        """Register ``frame`` against the table reference (no reference yet: ``"unknown"``).
+
+        A view followed by ECC (the last frame was registered as moved) is tracked from its last
+        transform first; otherwise (or if that fails) the phase correlation runs, and a frame it cannot
+        register is tried by ECC recovery (``recover``)."""
         cfg = self.config
         if not cfg.enabled or self._ref is None:
             self.last = ViewRegistration("unknown")
@@ -376,8 +439,50 @@ class CameraRegistration:
         if feat.shape != self._ref.shape:
             self.last = ViewRegistration("lost")
             return self.last
+        H, W = frame.shape[:2]
+        self._shape_px = (H, W)
+        track, self._track = self._track, None
+        cand_before = self._candidate
+        reg: Optional[ViewRegistration] = None
+        if track is not None and cfg.recover:
+            m, cc = self._ecc(feat, track.matrix)
+            if m is not None and cc >= cfg.recover_min_cc:
+                cand = ViewRegistration("moved", matrix=m, response=cc)
+                self._tracked += 1
+                if self._tracked % max(1, cfg.recheck_every) == 0:
+                    # a followed view may sit in a local optimum: an alternative clearly better is taken
+                    alt = self._best_ecc(feat, [])
+                    if alt is not None and alt.response > cc + cfg.recheck_margin and not self._same_transform(alt, cand, W, H):
+                        cand = alt
+                if self._same_transform(track, cand, W, H):
+                    self._candidate = None
+                    reg = self._finish(cand, feat, keep, W, H)
+                else:
+                    self._candidate = cand
+        if reg is None:
+            self._tracked = 0
+            # (a transform proposed by the previous frame is checked at once: it needs this frame to confirm it)
+            retry = (self._lost_streak < cfg.lost_backoff_frames or self._lost_streak % max(1, cfg.lost_retry_every) == 0
+                     or self._fresh_candidate)
+            prev_candidate = self._candidate
+            reg = self._register_pc(feat, keep, W, H, retry)
+            if reg.status == "lost" and cfg.recover and retry and not self._too_hidden(reg):
+                reg = self._recover(feat, keep, W, H, reg, prev_candidate) or reg
+        self._lost_streak = self._lost_streak + 1 if reg.status == "lost" else 0
+        self._fresh_candidate = self._candidate is not None and self._candidate is not cand_before
+        if reg.status == "moved":
+            self._track = reg
+        else:
+            self._tracked = 0
+        self.last = reg
+        return reg
+
+    def _register_pc(self, feat: np.ndarray, keep: np.ndarray, W: int, H: int, search: bool = True) -> ViewRegistration:
+        """Phase-correlation registration (translation, and a scale search when ``search``; see the
+        module docstring)."""
+        cfg = self.config
         best = (*self._correlate(feat, 1.0), 1.0)
-        if best[0] < cfg.accept_response:
+        if best[0] < cfg.accept_response and search:
             n = int(round((cfg.max_scale - cfg.min_scale) / cfg.coarse_step))
             for k in range(n + 1):
                 s = cfg.min_scale + k * cfg.coarse_step
@@ -398,39 +503,126 @@ class CameraRegistration:
                         best = r
         resp, dx, dy, s = best
         f = max(1, int(cfg.downscale))
-        H, W = frame.shape[:2]
         h, w = feat.shape
         # canonical (low-res) p -> scaled image p + d -> frame: s * (p + d - c) + c  (c = low-res centre)
         cx, cy = w / 2.0, h / 2.0
         tx = f * (s * (dx - cx) + cx)
         ty = f * (s * (dy - cy) + cy)
-        candidate, self._candidate = self._candidate, None
+        candidate = self._candidate
         if resp < cfg.min_response:
-            self.last = ViewRegistration("lost", s, tx, ty, resp)
-            return self.last
+            return ViewRegistration("lost", s, tx, ty, resp)
         if math.hypot(tx, ty) <= cfg.still_shift_px and abs(s - 1.0) <= cfg.still_scale:
-            self.last = ViewRegistration("still", 1.0, 0.0, 0.0, resp)
+            self._candidate = None
             self._learn(feat, keep)
-            return self.last
+            return ViewRegistration("still", 1.0, 0.0, 0.0, resp)
         if resp < cfg.moved_min_response:
-            self.last = ViewRegistration("lost", s, tx, ty, resp)
-            return self.last
+            return ViewRegistration("lost", s, tx, ty, resp)
         reg = ViewRegistration("moved", s, tx, ty, resp)
         if cfg.refine:
             refined = self._refine(feat, reg, W, H)
             if refined is not None:
                 reg.matrix = refined
         reg.hidden = frozenset(self._hidden(reg, W, H))
-        n_regions = sum(1 for kind, _, _ in self.layout.card_regions() if kind != "burn")
-        if len(reg.hidden) > cfg.max_hidden_frac * n_regions:
+        if self._too_hidden(reg):
             reg.status = "lost"
         else:
             # a weak move is trusted only when the previous frame registered the same transform
             self._candidate = reg
             if resp < cfg.moved_confirm_response and (candidate is None or not self._same_transform(candidate, reg, W, H)):
                 reg = replace(reg, status="lost")
-        self.last = reg
         return reg
+
+    def _too_hidden(self, reg: ViewRegistration) -> bool:
+        n_regions = sum(1 for kind, _, _ in self.layout.card_regions() if kind != "burn")
+        return len(reg.hidden) > self.config.max_hidden_frac * n_regions
+
+    def _ecc(self, feat: np.ndarray, init: np.ndarray) -> tuple[Optional[np.ndarray], float]:
+        """ECC (affine) registration of ``feat`` against the reference from ``init`` (2x3, canonical -> frame
+        pixels): half resolution first, then full (feature) resolution. Returns the transform (frame
+        pixels) and its correlation; the transform is None when ECC fails or it is implausible for a
+        camera (``recover_*`` bounds)."""
+        cfg = self.config
+        f = float(max(1, int(cfg.downscale)))
+        ref = self._ref.astype(np.float32)
+        h, w = feat.shape
+        m = np.asarray(init, np.float32).copy()
+        m[:, 2] /= 2.0 * f
+        crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, int(cfg.recover_iterations), 1e-4)
+        try:
+            if self._ref_half is None or self._ref_half.shape != (h // 2, w // 2):
+                self._ref_half = cv2.resize(ref, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+            half = cv2.resize(feat, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+            _, m = cv2.findTransformECC(self._ref_half, half, m, cv2.MOTION_AFFINE, crit, None, 1)
+            m[:, 2] *= 2.0
+            cc, m = cv2.findTransformECC(ref, feat, m, cv2.MOTION_AFFINE,
+                                         (crit[0], max(5, crit[1] // 2), crit[2]), None, 1)
+        except cv2.error:
+            return None, -1.0
+        if not np.all(np.isfinite(m)):
+            return None, -1.0
+        out = m.astype(np.float64)
+        out[:, 2] *= f
+        A = out[:, :2]
+        sv = np.linalg.svd(A, compute_uv=False)
+        zoom = math.sqrt(abs(float(np.linalg.det(A))))
+        rot = math.degrees(math.atan2(A[1, 0] - A[0, 1], A[0, 0] + A[1, 1]))
+        if not (cfg.recover_min_scale <= zoom <= cfg.recover_max_scale and abs(rot) <= cfg.recover_max_rotation_deg
+                and sv[1] > 0 and sv[0] / sv[1] <= cfg.recover_max_anisotropy):
+            return None, float(cc)
+        return out, float(cc)
+
+    def _is_still(self, m: np.ndarray) -> bool:
+        """``m`` is the canonical framing up to camera jitter (``still_*``)."""
+        cfg = self.config
+        A = m[:, :2]
+        zoom = math.sqrt(abs(float(np.linalg.det(A))))
+        rot = math.degrees(math.atan2(A[1, 0] - A[0, 1], A[0, 0] + A[1, 1]))
+        H, W = self._shape_px
+        cx, cy = W / 2.0, H / 2.0  # the frame centre's move (a zoom about the centre moves no centre)
+        mx = m[0, 0] * cx + m[0, 1] * cy + m[0, 2] - cx
+        my = m[1, 0] * cx + m[1, 1] * cy + m[1, 2] - cy
+        return (math.hypot(mx, my) <= cfg.still_shift_px and abs(zoom - 1.0) <= cfg.still_scale
+                and abs(rot) <= cfg.still_rotation_deg)
+
+    def _finish(self, reg: ViewRegistration, feat: np.ndarray, keep: np.ndarray, W: int, H: int) -> ViewRegistration:
+        """An accepted ECC transform: "still" (canonical framing: the reference learns), "moved", or "lost"
+        (most of the table out of view)."""
+        if self._is_still(reg.matrix):
+            self._learn(feat, keep)
+            return ViewRegistration("still", 1.0, 0.0, 0.0, reg.response)
+        reg.hidden = frozenset(self._hidden(reg, W, H))
+        if self._too_hidden(reg):
+            reg.status = "lost"
+        return reg
+
+    def _recover(self, feat: np.ndarray, keep: np.ndarray, W: int, H: int, coarse: ViewRegistration,
+                 candidate: Optional[ViewRegistration]) -> Optional[ViewRegistration]:
+        """ECC recovery of a frame the phase correlation lost (see ``recover``): from the best coarse
+        estimate, then the identity. A transform away from the canonical framing needs the previous
+        frame to have proposed the same one (``confirm_px``)."""
+        best = self._best_ecc(feat, [coarse.matrix])
+        if best is None:
+            return None
+        reg = self._finish(best, feat, keep, W, H)
+        if reg.status != "moved":
+            self._candidate = None
+            return reg
+        self._candidate = reg
+        if candidate is None or not self._same_transform(candidate, reg, W, H):
+            return replace(reg, status="lost")
+        return reg
+
+    def _best_ecc(self, feat: np.ndarray, inits: list) -> Optional[ViewRegistration]:
+        """The ECC transform with the highest correlation (at least ``recover_min_cc``) from ``inits`` and the
+        identity: the periodic felt (seat circles) gives local optima a seat apart - the best one is the table."""
+        cfg = self.config
+        ident = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        best = None
+        for init in [ident] + [m for m in inits if not np.allclose(m, ident)]:
+            m, cc = self._ecc(feat, init)
+            if m is not None and cc >= cfg.recover_min_cc and (best is None or cc > best[1]):
+                best = (m, cc)
+        return None if best is None else ViewRegistration("moved", matrix=best[0], response=best[1])
 
     def _same_transform(self, a: ViewRegistration, b: ViewRegistration, W: int, H: int) -> bool:
         """Every dealer / seat region centre maps to within ``confirm_px`` pixels under both transforms."""
@@ -479,16 +671,22 @@ class CameraRegistration:
         self._hann = cv2.createHanningWindow((feat.shape[1], feat.shape[0]), cv2.CV_32F)
 
     def _hidden(self, reg: ViewRegistration, W: int, H: int) -> list[tuple[str, object]]:
+        """Dealer / seat regions whose card zone is not (``min_visible_frac``) inside the frame."""
         out = []
+        ch = self.layout.card_height_px(H)
+        m = 0.0 if ch is None else self.config.hidden_margin_frac * ch / self.layout.card_aspect
+        frame = np.float32([[0, 0], [W, 0], [W, H], [0, H]])
         for kind, seat, rect in self.layout.card_regions():
             if kind == "burn":
                 continue
             x0, y0, x1, y1 = rect.x * W, rect.y * H, (rect.x + rect.w) * W, (rect.y + rect.h) * H
-            fx0, fy0 = reg.to_frame(x0, y0)
-            fx1, fy1 = reg.to_frame(x1, y1)
-            area = max(1e-6, (fx1 - fx0) * (fy1 - fy0))
-            vis = max(0.0, min(fx1, W) - max(fx0, 0.0)) * max(0.0, min(fy1, H) - max(fy0, 0.0))
-            if vis / area < self.config.min_visible_frac:
+            if x1 - x0 > 2 * m and y1 - y0 > 2 * m:
+                x0, y0, x1, y1 = x0 + m, y0 + m, x1 - m, y1 - m
+            quad = np.float32([reg.to_frame(x, y) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))])
+            area = abs(float(cv2.contourArea(quad)))
+            inter, _ = cv2.intersectConvexConvex(quad, frame)
+            vis = float(inter) / area if area > 0 else 0.0
+            if vis < self.config.min_visible_frac:
                 out.append((kind, seat))
         return out
 
@@ -498,7 +696,6 @@ class CameraRegistration:
         for _, _, rect in self.layout.card_regions():
             x0, y0, x1, y1 = rect.x * W, rect.y * H, (rect.x + rect.w) * W, (rect.y + rect.h) * H
             if reg.moved:
-                x0, y0 = reg.to_frame(x0, y0)
-                x1, y1 = reg.to_frame(x1, y1)
+                x0, y0, x1, y1 = _bounds(reg, x0, y0, x1, y1)
             out.append((max(0, int(round(x0))), max(0, int(round(y0))), min(W, int(round(x1))), min(H, int(round(y1)))))
         return out

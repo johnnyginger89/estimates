@@ -20,6 +20,8 @@ import {
   RangeBar,
   ReplayBadge,
   SimBadge,
+  UncalibratedBadge,
+  VisionBadge,
   cx,
 } from "../components/ui";
 import { VirtualList } from "../components/VirtualList";
@@ -135,7 +137,11 @@ function AdvantagePanel({ t, curve }: { t: TableRow; curve: TableDetailT["advant
           ) : null}
         </>
       ) : (
-        <Empty>No advantage estimate available.</Empty>
+        <Empty>
+          {t.uncalibrated
+            ? "UNCALIBRATED profile: no advantage is estimated until the card recognition for this game has been validated on real recordings (the count shown is unverified)."
+            : "No advantage estimate available."}
+        </Empty>
       )}
     </Panel>
   );
@@ -451,6 +457,8 @@ export function TableDetail() {
           <h1 className="text-[17px] font-semibold truncate">{t.table_name}</h1>
           {t.is_simulated ? <SimBadge /> : null}
           {isReplayRow(t) ? <ReplayBadge /> : null}
+          {t.source === "vision" ? <VisionBadge /> : null}
+          {t.uncalibrated ? <UncalibratedBadge /> : null}
         </div>
         <span className="font-mono text-[12px] text-fg-dim">{t.rules_label}</span>
         <span className="text-fg-dim text-[12px]">

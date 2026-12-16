@@ -16,6 +16,7 @@ Blackjack Radar monitors many blackjack tables at once. For each table it tracks
 | **Pragmatic Play, Evolution, Playtech** | **Disabled.** No authorised data access exists (see [Providers](#providers-and-their-blockers)) |
 | Authorised structured feed (JSON over WebSocket or HTTP) | Implemented and tested against a local test server; no real operator feed has been connected |
 | Screen observation (Playwright, read-only) | Implemented; off unless you explicitly authorise it for a page; tested only on a locally served synthetic page |
+| Desktop watcher (read-only screenshots of regions of your own screen) | Implemented and tested with fake screens of synthetic tables. **No casino profile is calibrated yet**: the Pragmatic Play profile is an `UNCALIBRATED` placeholder that gives no recommendations until it is calibrated on a real recording |
 
 Out of the box the app runs on **simulated tables**. They are labelled `SIMULATED` everywhere: a banner, a badge on every row, `is_simulated` in the API and `data_mode` in `/api/health`. Replayed recordings are labelled `REPLAY` (`is_replay`, and `data_mode` becomes `mixed`), and they never raise alerts.
 
@@ -73,6 +74,10 @@ All commands run from `backend/` as `python -m bjradar <command>`.
 | `calibrate` | Monte Carlo calibration of the advantage model for a rule set. Results are stored in the data dir and used by the dashboard |
 | `benchmark` | Multi-table capacity benchmark. Example: `benchmark --tables 10 50 100 --duration 10 [--db]` |
 | `record` / `replay FILE` | Record event streams to JSONL and replay them (`replay --serve` shows a replay in the dashboard) |
+| `record-screen` | Record a screen region to a frame directory (read-only), or `--from-video FILE` to convert a phone / OBS screen recording; `--list-monitors` |
+| `evaluate-recording DIR --profile P` | Run the vision pipeline over a frame directory: rounds, cards, count timeline, events, `--overlays N`, accuracy against `--truth` |
+| `render-synthetic-recording` | Write a synthetic frame directory with `truth.jsonl` (test data for `evaluate-recording`) |
+| `benchmark-desktop` | CPU cost of one desktop table (grab + recognition) on your machine |
 
 ## How it works
 
@@ -143,12 +148,156 @@ Bets are only ever *reduced* by limits. Nothing raises a bet after losses.
 | `vision_sim` | Enabled | Renders synthetic table video and runs the **real** recognition pipeline on it |
 | `replay` | Off until files are given | `BJR_REPLAY_FILES` or `bjradar replay FILE` |
 | `structured_feed` | Off until configured | An operator-authorised JSON feed (WebSocket or HTTP polling) with a field mapping. Set `BJR_FEEDS_CONFIG=feeds.json`; see `bjradar/providers/structured_feed.py` for the format. This is the supported route for real tables you are authorised to receive data for |
+| `desktop` | Off | Read-only screenshots of regions of **your own screen** where you opened the tables yourself. Needs `BJR_DESKTOP_AUTHORIZED=true` and `desktop` in `BJR_PROVIDERS_ENABLED`. See [Watching your own casino windows](#watching-your-own-casino-windows-desktop) |
 | `screen` | Off | Read-only screenshots of one page you are authorised to observe. Needs `BJR_SCREEN_URL`, `BJR_SCREEN_AUTHORIZED=true`, a measured layout, rank templates from your own labelled screenshots, and confirmed rules (`BJR_SCREEN_RULES`). It never logs in, clicks or types |
 | **Pragmatic Play** | **Disabled** | No public or authorised observation API exists for this project. Its tables are only reachable inside logged-in operator sessions whose terms typically forbid automated observation and advantage tools. We do not scrape lobbies, log in or bypass protections, and no endpoint has been invented |
 | **Evolution** | **Disabled** | Same blocker |
 | **Playtech** | **Disabled** | Same blocker |
 
 The provider adapters are modular: a new authorised source implements `ProviderAdapter.discover()` and `.stream()` and emits the core events. The same physical table offered by several casinos is merged using its physical key plus a card-sequence fingerprint.
+
+## Watching your own casino windows (desktop)
+
+This is the route for watching several live tables you play at, for example Pragmatic Play live blackjack at your casino:
+
+- **You** log in to the casino in your own browser, as usual, and open the tables yourself, each in its own window or tab placed side by side.
+- Blackjack Radar runs on the **same computer** and takes read-only screenshots of the screen rectangles you mark.
+- It never logs in, clicks, types, moves the mouse, opens or navigates pages, automates a browser or works around anti-bot measures. It does not use or invent any casino API, and it never places bets.
+
+> **Status: no casino profile is calibrated yet.** The recognition has only been validated on synthetic tables. The shipped `pragmatic-UNCALIBRATED` profile is a placeholder: its tables run (so you can check the alignment), but they are marked **UNCALIBRATED** and get no advantage, no bet recommendation and no alerts. Calibration needs a real recording from you (see [step 6](#6-make-a-calibration-recording-and-send-it)).
+
+### 1. Install and start
+
+Docker cannot see your screen, so this runs directly on your computer. You need Python 3.11+ and, for the dashboard, Node.js 20+.
+
+- **macOS / Linux:** `scripts/start-desktop.sh`
+- **Windows:** double-click `scripts\start-desktop.bat` (or run `powershell -ExecutionPolicy Bypass -File scripts\start-desktop.ps1`)
+
+The script:
+1. creates a virtual environment (`.venv-desktop`);
+2. runs `pip install -e "backend[desktop,fast]"` (`desktop` installs `mss`, the screen-capture library);
+3. builds the dashboard if Node.js is installed; otherwise it explains what is missing;
+4. asks you to type `YES` to confirm that you are allowed to observe these windows;
+5. starts the server with `BJR_PROVIDERS_ENABLED=desktop` and `BJR_DESKTOP_AUTHORIZED=true` on `http://127.0.0.1:8000`.
+
+To do it by hand: `pip install -e "backend[desktop]"`, then `BJR_PROVIDERS_ENABLED=desktop BJR_DESKTOP_AUTHORIZED=true python -m bjradar serve`.
+
+The server listens on 127.0.0.1 only, so only this computer can reach it. Screen snapshots and previews, and changes to the table list, are additionally refused to any client that is not on this computer, unless you set `BJR_DESKTOP_ALLOW_REMOTE=true`. Every `/api/desktop/*` request must also name this computer in its `Host` header (`localhost`, an IP address, or a name you list in `BJR_ALLOWED_HOSTS`): that stops a web page whose own domain resolves to 127.0.0.1 (DNS rebinding) from reading your screen through your browser. Do not expose this port: the API has no login.
+
+Platform notes:
+- **macOS:** screen capture needs permission. Go to System Settings > Privacy & Security > Screen & System Audio Recording (older versions: Screen Recording), enable the terminal app you started the script from, then quit and reopen it. Without the permission, captures show only the wallpaper or fail. On Retina displays, regions are in points and the capture is at full pixel resolution (the status shows `pixel_scale` 2).
+- **Windows:** regions are in physical pixels, also at 125 % or 150 % display scaling, because the capture is DPI-aware. Mark the regions on the snapshot in the dashboard, which is already in physical pixels. If you change scaling, resolution or the monitor arrangement afterwards, mark the regions again. A region that no longer fits its monitor is reported as a capture error, never cropped.
+- **Linux:** use an X11 session. Under Wayland, `mss` returns black frames or fails.
+- **Black windows:** some browsers draw protected video black in screenshots when hardware acceleration is on. If the preview is black, turn off hardware acceleration in the browser that shows the tables. A region that stays black or uniform is treated as a lost connection and is never counted.
+- **Frozen pictures:** live dealer video is never a still picture. If a region shows exactly the same picture for 5 seconds (or 10 captures at low frame rates), for example because the stream stalled or the browser paused a background tab, the table is treated as a lost connection and its count becomes invalid until the next shuffle. Keep the table windows visible and not minimised; some browsers throttle hidden tabs. A frozen video with a moving overlay (a countdown drawn over it inside the region) is not detected.
+
+### 2. Open the tables yourself
+
+Open each table in its own browser window and arrange the windows so that none overlaps another. Two enabled regions that cover mostly the same area are refused (one table marked twice would be counted as two tables). Size matters more than the number of tables: the synthetic profile is reliable from about **1200 px** table width, and at 960 px it already invalidates counts rather than reading them. Two large windows give better counts than six small ones. Do not move, resize, zoom or cover a window after you have marked it.
+
+### 3. Mark the regions
+
+Open the **Screen tables** page in the dashboard. Its API is `GET /api/desktop/status`, `POST /api/desktop/snapshot`, `GET`/`PUT /api/desktop/tables` and `POST /api/desktop/tables/{id}/preview`; you can also edit `desktop_tables.json` by hand: `{"version": 1, "tables": [{"id": "t1", "name": "Blackjack 3", "monitor": 1, "region": [x, y, w, h], "profile": "pragmatic-UNCALIBRATED", "enabled": true}]}` with the region relative to the monitor. On the page:
+1. Pick a monitor; a snapshot of it is shown.
+2. Drag a rectangle around the table area of each window: the felt with the dealer's and players' cards and the shoe / banner area, without browser bars.
+3. Give each table a name and choose a profile.
+4. Use **Preview** to check the alignment. It draws the profile's regions (dealer, seats, burn, banner) and the detected cards on a fresh capture. The dealer and seat boxes must sit on the card positions.
+5. Save. Tables start immediately; adding, removing or editing one does not restart the others.
+
+![Screen tables page on the FAKE synthetic screen: three marked regions, two on the calibrated synthetic profile, one on the uncalibrated placeholder](docs/screenshots/screen-tables.png)
+
+The screenshot shows the page against the development fake screen (`BJR_DESKTOP_FAKE=synthetic`), so everything in it is labelled SIMULATED. Boxes can be moved by dragging and nudged with the arrow keys; the x / y / w / h fields take exact values. **Start** / **Stop** switch one saved table on or off without touching the others.
+
+The tables then appear on the Dashboard with a `VISION` source label, plus `UNCALIBRATED` where that applies. Each table's count starts **incomplete** and becomes valid only after a shuffle has been seen, which is the same rule as for every other source.
+
+### 4. What "uncalibrated" means
+
+A profile describes how one game looks on screen: where the dealer's and players' cards are (`layout.json`), what the rank symbols look like (`templates.npz`), and the game rules (`rules.json`). A profile is *calibrated* only when its layout and templates were measured on real recordings of that game and `evaluate-recording` showed that the cards are read correctly.
+
+An uncalibrated profile may misread or miss cards, so its tables:
+- are always grey;
+- show no advantage figure at all (the API returns `advantage: null`), no hypothetical wager and no paper bets; their count is shown but is unverified;
+- send no alerts of any kind.
+
+Rules are a separate gate: they are unconfirmed (no recommendation) until `rules.json` says `"rules_confirmed": true`, which should only be set after you have read the game's rules panel.
+
+### 5. Honest notes before you rely on it
+
+- **The edge is small.** Online live blackjack typically uses 8 decks cut at about 50 % penetration. A positive count is rare and short-lived, and the advantage at a high count is a fraction of a percent. Most of the time every table is red or grey. Watching more tables only helps when each one is read correctly.
+- **Casino terms commonly prohibit software aids** such as counting tools, and the casino may close accounts or withhold winnings. Whether to use it is your decision and your responsibility.
+- **Read-only by design.** No code path in Blackjack Radar can click, type or bet; you place every bet yourself.
+- **Never VALID-and-wrong is the goal, but not guaranteed.** See [Known limitations](#known-limitations). On a real game, the accuracy is unknown until it has been measured on a recording.
+
+### 6. Make a calibration recording and send it
+
+What to capture, about 10 to 15 minutes of one table:
+- the table at the size you will use for watching it;
+- at least one **shuffle / new shoe**, including the screen or message the game shows during it;
+- several complete rounds, including splits or doubles if they happen;
+- the game's **rules panel** (open it once, or take a screenshot of it): decks, dealer stands or hits on soft 17, blackjack payout, doubling, splitting, surrender, and when the shoe is shuffled.
+
+Either record the region directly:
+
+```bash
+cd backend
+python -m bjradar record-screen --list-monitors
+python -m bjradar record-screen --monitor 1 --region 100,120,1280,720 --minutes 15 --fps 2 --out ~/bjr-recording
+# or the region of a table you already marked: --table <id>
+```
+
+It prints the frame size, an estimate of the disk use (`--format jpg` is much smaller than PNG) and its progress.
+
+Or record with your phone or OBS and convert the video:
+
+```bash
+python -m bjradar record-screen --from-video screen.mp4 --fps 2 --out ~/bjr-recording [--crop x,y,w,h] [--start-s 30]
+```
+
+A `--crop` must lie completely inside the video picture; it is refused, never clipped. Recordings of the development fake screen (`record-screen --fake`) are labelled `"source": "fake-screen", "simulated": true` and shown as SYNTHETIC by `evaluate-recording`: never send one as a calibration recording.
+
+The output is a frame directory: `meta.json`, `frames.jsonl` and `frames/000000.png`, and so on. Compress it and send it together with the rules panel screenshot. With it we can measure a layout, build rank templates from labelled frames and check the result:
+
+```bash
+python -m bjradar evaluate-recording ~/bjr-recording --profile pragmatic-UNCALIBRATED --overlays 20
+python -m bjradar evaluate-recording ~/bjr-recording --profile <calibrated profile> --truth truth.jsonl
+```
+
+`evaluate-recording` prints:
+- the cards recognised in each round;
+- the count status timeline and the events (shuffle evidence, view gaps, missed cards);
+- with `--overlays N`, N detection overlay images;
+- with a truth file, exact metrics: cards correct, missed and wrong, rounds exact, and **VALID-and-wrong rounds**. Truth rounds are matched to detected rounds by their cards, so a round the pipeline never saw (a freeze or capture gap) is reported as *not detected* rather than as misreads of every later round.
+
+The truth file format is documented in `bjradar/recognition/recording.py`. Each line is one round, `{"round": 0, "cards": ["K", "7", "10h", ...]}`, or slot objects `{"seat": 1, "hand": 0, "position": 0, "rank": "T"}`.
+
+To try the evaluator without a recording: `python -m bjradar render-synthetic-recording --out /tmp/syn`, then `python -m bjradar evaluate-recording /tmp/syn --profile synthetic-demo`. Synthetic data is labelled as such.
+
+### Cost per table
+
+Measured on the 4-core cloud VM used for development, with a fake screen of synthetic tables, a busy table (7 seats), medium noise, and `python -m bjradar benchmark-desktop --fake`:
+
+| Table region | Recognition, wall time per frame | CPU per frame (OpenCV single-threaded) |
+|---|---|---|
+| 1200x675 | 49 ms | not measured |
+| 1600x900 | 60 to 78 ms | 74 ms |
+| 1920x1080 | 67 ms | not measured |
+
+At 2 frames/s, one 1600x900 table therefore costs about **15 % of one core** for recognition, plus the screen grab. The grab could not be measured here because the VM has no display; run `benchmark-desktop --region ...` on your machine.
+
+With OpenCV's default multi-threading, the process CPU time per frame is about 3 times higher (about 225 ms at 1600x900) for the same wall time, because of thread overhead.
+
+Your browser decoding several live video streams usually costs more than Blackjack Radar does.
+
+**Recommended:** at most **6 tables** at once (saving more returns a warning; the hard limit is `BJR_DESKTOP_MAX_TABLES`, default 12), each at least 1200 px wide, at 2 fps. `GET /api/desktop/tables` reports the measured grab and recognition time of each table.
+
+### Development: the fake screen
+
+`BJR_DESKTOP_FAKE=synthetic` (with `BJR_DESKTOP_AUTHORIZED=true` and `desktop` enabled) replaces the real screen with a fake one:
+- two fake monitors with four synthetic table windows;
+- every row it produces is labelled SIMULATED;
+- `GET /api/desktop/status` lists where the fake windows are.
+
+It is used by the tests and the dashboard's end-to-end run, and is never enabled by default.
 
 ## Configuration
 
@@ -166,18 +315,26 @@ Every setting can be set by environment variable (prefix `BJR_`, see `backend/bj
 | `BJR_COUNTING_SYSTEM` | `hilo` | `hilo`, `ko`, `hiopt1`, `hiopt2`, `omega2`, `zen`, `halves` |
 | `BJR_TC_ROUNDING` / `BJR_DECK_ESTIMATION` | `exact` / `exact` | true-count rounding and deck estimation |
 | `BJR_TELEGRAM_BOT_TOKEN`, `BJR_TELEGRAM_CHAT_ID` | unset | optional Telegram alerts. The token is never returned by the API and is redacted from logs |
+| `BJR_DESKTOP_AUTHORIZED` | `false` | your acknowledgement that you may observe the windows you mark; nothing is captured without it |
+| `BJR_DESKTOP_CONFIG` | `<data dir>/desktop_tables.json` | the desktop table list (edited from the Screen tables page) |
+| `BJR_DESKTOP_FPS` | `2` | screenshots per second per desktop table |
+| `BJR_DESKTOP_MAX_TABLES` | `12` | hard limit of configured desktop tables (6 or fewer recommended) |
+| `BJR_DESKTOP_PROFILES_DIR` | `<data dir>/profiles` | your own table profiles (the built-in ones are always available) |
+| `BJR_DESKTOP_ALLOW_REMOTE` | `false` | serve screen snapshots / previews to, and accept table-list changes from, other computers (refused by default) |
+| `BJR_ALLOWED_HOSTS` | unset | extra `Host` names the `/api/desktop/*` endpoints answer to, besides `localhost`, IP addresses and `BJR_HOST` (DNS-rebinding guard) |
+| `BJR_DESKTOP_FAKE` | unset | development / tests only: `synthetic` replaces the screen by a fake screen of synthetic tables (rows labelled SIMULATED) |
 
 ## Tests
 
 ```bash
 cd backend
-python -m pytest -q -m "not slow"      # 836 tests, about 6 min on 4 cores
+python -m pytest -q -m "not slow"      # 880 tests (875 pass, 5 skipped here), about 7 min on 4 cores
 python -m pytest -q -m slow            # long statistical / vision sweeps
 BJR_TEST_POSTGRES_URL=postgresql+asyncpg://... python -m pytest -q tests/test_storage.py
 
 cd ../frontend
 npm run typecheck && npm test && npm run build
-npm run e2e                            # real backend + Playwright end-to-end
+npm run e2e                            # real backend + Playwright end-to-end (incl. Screen tables on the FAKE screen)
 ```
 
 What the tests cover:
@@ -193,6 +350,7 @@ What the tests cover:
 - **Strategy and EV:** basic strategy against the published charts; calculator vs simulator for 14 rule sets.
 - **Advantage and betting:** the advantage model and its classification; bet sizing gates and limits, including a 3,000-case randomised check and non-finite inputs.
 - **Vision:** recognition accuracy at three noise levels, end-to-end vision → count sessions, and a real-Chromium capture test.
+- **Desktop watcher** (`tests/test_desktop.py`, fake screens): three tables on one fake monitor read exactly and VALID, mid-shoe join stays incomplete, a moved window, a blank region or a frozen picture is never counted, one window marked twice is refused, grab errors reconnect, HiDPI scale, uncalibrated profiles give no recommendation or alert, config validation, runtime add / remove / edit, the desktop API (locality, CSRF, foreign `Host` names, profile names only, refusal when not authorised), recorder, video conversion (crop checks) and evaluator (round alignment), and a check that no input or automation module is imported.
 - **Platform:**
   - providers, including structured-feed sequencing and dedupe;
   - monitor reconnects, staleness and recovery;
@@ -266,10 +424,13 @@ blackjack-radar/
     sim/         basic strategy / EV calculator, numba simulator
     ev/          advantage model
     betting/     hypothetical bet sizing
-    recognition/ OpenCV card recognition, frame tracker, banner OCR, Playwright source
-    providers/   simulated, vision_sim, replay, structured_feed, screen, disabled real providers
+    recognition/ OpenCV card recognition, frame tracker, banner OCR, Playwright source,
+                 desktop capture (mss), fake screen, profiles, recordings / evaluator
+    profiles/    desktop table profiles (synthetic-demo, pragmatic-UNCALIBRATED)
+    providers/   simulated, vision_sim, replay, structured_feed, screen, desktop, disabled real providers
     monitor/     TableManager (workers, reconnects, staleness, dedupe)
     storage/ alerts/ paper/ analytics/ api/ cli.py
   backend/tests/
   frontend/      React + TypeScript + Tailwind dashboard (src/, scripts/, screenshots/)
+  scripts/       start-desktop.sh / .ps1 / .bat: desktop watcher launchers for your own computer
 ```

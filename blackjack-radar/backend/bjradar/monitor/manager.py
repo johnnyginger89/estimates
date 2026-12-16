@@ -828,7 +828,8 @@ class TableManager:
             "stale": stale,
             "latency_ms": st.last_latency_ms,
             "count": snap.to_dict(),
-            "advantage": est.model_dump(mode="json"),
+            # an uncalibrated recogniser's count is unverified: no advantage figure at all (only the grey reason)
+            "advantage": None if desc.uncalibrated else est.model_dump(mode="json"),
             "wager": wager.model_dump(mode="json"),
             "condition": est.classification,
             "condition_reason": condition_reason(est),
@@ -1070,7 +1071,8 @@ class TableManager:
             model = None
             for p in hist[start:]:
                 adv = None
-                if p.get("status") == "valid" and p.get("true_count_raw") is not None:
+                if (p.get("status") == "valid" and p.get("true_count_raw") is not None
+                        and not st.descriptor.uncalibrated):
                     model = model or AdvantageModel.get(st.descriptor.rules, tr.system.key)
                     adv = model.ev(p["true_count_raw"])
                 self._pending["history"].append(

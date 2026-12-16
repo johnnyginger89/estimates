@@ -7,6 +7,7 @@ export interface ApiState<T> {
   /** epoch ms of the last successful load */
   updatedAt: number | null;
   reload: () => Promise<void>;
+  /** replace the data (e.g. with a save response); aborts a request still in flight so it cannot overwrite it */
   setData: (d: T) => void;
 }
 
@@ -56,5 +57,16 @@ export function useApi<T>(
     };
   }, [reload, pollMs]);
 
-  return { data, error, loading, updatedAt, reload, setData };
+  // Data set by the caller (e.g. the response of a save) is newer than any request still in flight:
+  // abort it, so a poll that started before the save cannot overwrite the saved state with stale data.
+  const setFresh = useCallback((d: T) => {
+    ctrl.current?.abort();
+    ctrl.current = null;
+    setData(d);
+    setError(null);
+    setLoading(false);
+    setUpdatedAt(Date.now());
+  }, []);
+
+  return { data, error, loading, updatedAt, reload, setData: setFresh };
 }

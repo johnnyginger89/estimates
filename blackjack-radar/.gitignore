@@ -11,3 +11,4 @@ data/
 *.db-journal
 .env
 .venv/
+.venv-desktop/

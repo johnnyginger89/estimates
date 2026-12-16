@@ -11,6 +11,15 @@ import type {
   AnalyticsSummary,
   AppSettings,
   BettingConfig,
+  DesktopPreview,
+  DesktopPreviewRequest,
+  DesktopProfile,
+  DesktopSnapshot,
+  DesktopSnapshotRequest,
+  DesktopStatus,
+  DesktopTableConfig,
+  DesktopTablesResponse,
+  DesktopTablesSaveResponse,
   EvModelStatus,
   ExportKind,
   Health,
@@ -179,6 +188,16 @@ export const api = {
 
   analytics: (signal?: AbortSignal) => get<AnalyticsSummary>("/api/analytics/summary", signal),
   evModels: (signal?: AbortSignal) => get<EvModelStatus[]>("/api/ev/models", signal),
+
+  // desktop watcher (read-only screenshots of regions of the user's own screen)
+  desktopStatus: (signal?: AbortSignal) => get<DesktopStatus>("/api/desktop/status", signal),
+  desktopProfiles: (signal?: AbortSignal) => get<DesktopProfile[]>("/api/desktop/profiles", signal),
+  desktopSnapshot: (req: DesktopSnapshotRequest) => send<DesktopSnapshot>("POST", "/api/desktop/snapshot", req),
+  desktopTables: (signal?: AbortSignal) => get<DesktopTablesResponse>("/api/desktop/tables", signal),
+  saveDesktopTables: (tables: DesktopTableConfig[]) =>
+    send<DesktopTablesSaveResponse>("PUT", "/api/desktop/tables", { tables }),
+  desktopPreview: (id: string, req: DesktopPreviewRequest = {}) =>
+    send<DesktopPreview>("POST", `/api/desktop/tables/${encodeURIComponent(id)}/preview`, req),
 };
 
 /** URL of a CSV export (downloaded by the browser via a plain link). */

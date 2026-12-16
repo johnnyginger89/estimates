@@ -79,6 +79,21 @@ RECOMMENDED_MAX_TABLES = 6
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$"
 
 
+#: two enabled regions sharing more than this part of the smaller one are the same table marked twice
+OVERLAP_MAX = 0.5
+
+
+def region_overlap(a, b) -> float:
+    """Intersection area / area of the smaller region (0 = disjoint, 1 = one inside the other)."""
+    ax, ay, aw, ah = (int(v) for v in a)
+    bx, by, bw, bh = (int(v) for v in b)
+    iw = min(ax + aw, bx + bw) - max(ax, bx)
+    ih = min(ay + ah, by + bh) - max(ay, by)
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    return (iw * ih) / float(max(1, min(aw * ah, bw * bh)))
+
+
 class DesktopTableConfig(BaseModel):
     """One screen region to watch."""
 
@@ -160,6 +175,8 @@ class DesktopAdapter(ProviderAdapter):
         max_tables: int = 12,
         use_tesseract: Optional[bool] = None,
         max_blank_s: Optional[float] = None,
+        max_frozen_s: Optional[float] = None,
+        max_frozen_frames: int = 3,
     ) -> None:
         super().__init__()
         from bjradar.recognition.desktop_source import mss_available
@@ -170,11 +187,14 @@ class DesktopAdapter(ProviderAdapter):
         self.authorized = bool(authorized)
         self.fps = float(fps)
         self.fake = fake
-        self.simulated = fake is not None
+        # a fake screen (dev mode or an injected test grabber) produces synthetic data: labelled SIMULATED
+        self.simulated = fake is not None or str(getattr(grabber, "kind", "")).startswith("fake")
         self.profiles_dir = profiles_dir
         self.max_tables = int(max_tables)
         self.use_tesseract = use_tesseract
         self.max_blank_s = max_blank_s
+        self.max_frozen_s = max_frozen_s
+        self.max_frozen_frames = max_frozen_frames
         self._grabber = grabber
         self._grabber_error: Optional[str] = None
         self.tables: dict[str, DesktopTableConfig] = {}
@@ -208,7 +228,7 @@ class DesktopAdapter(ProviderAdapter):
             if self.fake == "synthetic":
                 from bjradar.recognition.desktop_fake import default_fake_screen
 
-                self._grabber = default_fake_screen()
+                self._grabber = default_fake_screen(anim_fps=self.fps)
             else:
                 try:
                     self._grabber = MssGrabber()
@@ -245,8 +265,8 @@ class DesktopAdapter(ProviderAdapter):
             notes.append("UNCALIBRATED: recognition not validated for this game - no advantage, no recommendation, no alerts.")
         if not profile.rules.rules_confirmed:
             notes.append("Rules not confirmed in the profile's rules.json: no recommendation is made.")
-        if self.fake:
-            notes.insert(0, "FAKE synthetic screen (BJR_DESKTOP_FAKE=synthetic): SIMULATED data for development and tests.")
+        if self.simulated:
+            notes.insert(0, "FAKE synthetic screen (BJR_DESKTOP_FAKE=synthetic or a test grabber): SIMULATED data.")
         return TableDescriptor(
             table_id=self.table_id(cfg.id),
             provider=self.key,
@@ -255,7 +275,7 @@ class DesktopAdapter(ProviderAdapter):
             table_name=cfg.name,
             casino="Your screen" if not self.fake else "FAKE screen",
             rules=profile.rules.model_copy(deep=True),
-            is_simulated=bool(self.fake),
+            is_simulated=self.simulated,
             source=EventSource.VISION,
             variant="Screen region",
             notes=notes,
@@ -267,7 +287,7 @@ class DesktopAdapter(ProviderAdapter):
         rt = self.runtime.get(cfg_id)
         if rt is None:
             rt = self.runtime[cfg_id] = {
-                "state": "idle", "frames": 0, "blank_frames": 0, "capture_errors": 0, "last_frame_ts": None,
+                "state": "idle", "frames": 0, "blank_frames": 0, "frozen_frames": 0, "capture_errors": 0, "last_frame_ts": None,
                 "last_error": None, "grab_ms": None, "pipeline_ms": None, "cpu_pct_of_core": None,
                 "frame_size": None, "profile_error": None,
             }
@@ -320,8 +340,15 @@ class DesktopAdapter(ProviderAdapter):
             raise ProviderConnectionError(str(exc)) from exc
         pipeline = VisionPipeline(table.table_id, layout=profile.layout, classifier=profile.classifier(),
                                   rules=profile.rules, use_tesseract=self.use_tesseract)
-        src = DesktopFrameSource(grabber, cfg.monitor, cfg.region, self.fps, max_blank_s=self.max_blank_s)
+        src = DesktopFrameSource(grabber, cfg.monitor, cfg.region, self.fps, max_blank_s=self.max_blank_s,
+                                 max_frozen_s=self.max_frozen_s, max_frozen_frames=self.max_frozen_frames)
         rt["state"] = "running"
+        # per-table totals across reconnects (each stream has a fresh frame source)
+        blank0, frozen0 = rt.get("blank_frames", 0), rt.get("frozen_frames", 0)
+
+        def counters() -> None:
+            rt["blank_frames"] = blank0 + src.blank_frames
+            rt["frozen_frames"] = frozen0 + src.frozen_frames
 
         def work(frame, ts):
             t0 = time.perf_counter()
@@ -332,7 +359,7 @@ class DesktopAdapter(ProviderAdapter):
             async for ts, frame, blank in src.frames():
                 events, ms = await asyncio.to_thread(work, frame, ts)
                 rt["frames"] += 1
-                rt["blank_frames"] = src.blank_frames
+                counters()
                 rt["last_frame_ts"] = ts
                 rt["frame_size"] = [int(frame.shape[1]), int(frame.shape[0])]
                 rt["pipeline_ms"] = ms if rt["pipeline_ms"] is None else 0.9 * rt["pipeline_ms"] + 0.1 * ms
@@ -345,6 +372,7 @@ class DesktopAdapter(ProviderAdapter):
                 for e in events:
                     yield e
         except DesktopCaptureError as exc:
+            counters()
             rt["capture_errors"] += 1
             rt["state"], rt["last_error"] = "error", str(exc)
             raise ProviderConnectionError(f"screen capture: {exc}") from exc
@@ -365,10 +393,15 @@ class DesktopAdapter(ProviderAdapter):
                 pass
 
     # ------------------------------------------------------------------ configuration
-    def validate(self, tables: list[DesktopTableConfig]) -> tuple[list[str], list[str]]:
-        """``(errors, warnings)`` of a proposed table list (unique ids, profiles, regions inside monitors)."""
+    def validate(self, tables: list[DesktopTableConfig], *, names_only: bool = False) -> tuple[list[str], list[str]]:
+        """``(errors, warnings)`` of a proposed table list (unique ids, profiles, regions inside monitors, no
+        two enabled regions over the same window).
+
+        ``names_only`` (the HTTP API): profiles must be referenced by name (user or built-in profile
+        directory), never by a path on disk.
+        """
         from bjradar.recognition.desktop_source import region_inside
-        from bjradar.recognition.profiles import ProfileError
+        from bjradar.recognition.profiles import ProfileError, is_profile_name
 
         errors: list[str] = []
         warnings: list[str] = []
@@ -388,6 +421,9 @@ class DesktopAdapter(ProviderAdapter):
         except Exception as exc:
             errors.append(f"cannot read the monitor layout to check the regions: {exc}")
         for t in tables:
+            if names_only and not is_profile_name(t.profile):
+                errors.append(f"{t.id}: profile must be a profile name (letters, digits, '.', '_', '-'), not a path")
+                continue
             try:
                 p = self.resolve_profile(t.profile)
                 if p.recommended_min_width and t.region[2] < p.recommended_min_width:
@@ -402,6 +438,17 @@ class DesktopAdapter(ProviderAdapter):
                 elif not region_inside(t.region, m):
                     errors.append(f"{t.id}: region {t.region} is not completely inside monitor {t.monitor} "
                                   f"({m.width}x{m.height})")
+        for i, a in enumerate(enabled):
+            for b in enabled[i + 1:]:
+                if a.monitor != b.monitor:
+                    continue
+                share = region_overlap(a.region, b.region)
+                if share > OVERLAP_MAX:
+                    errors.append(f"{a.id} and {b.id}: regions overlap by {share:.0%} - the same table marked twice? "
+                                  "(it would be counted as two tables)")
+                elif share > 0:
+                    warnings.append(f"{a.id} and {b.id}: regions overlap ({share:.0%}); a window covering another one "
+                                    "hides its cards")
         return errors, warnings
 
     async def apply_tables(self, tables: list[DesktopTableConfig], manager=None) -> dict:
@@ -456,7 +503,7 @@ class DesktopAdapter(ProviderAdapter):
             return diff
 
     # ------------------------------------------------------------------ views
-    def status(self) -> dict:
+    def capture_status(self) -> dict:
         from bjradar.recognition.desktop_source import mss_available, mss_version
 
         monitors: list[dict] = []
@@ -474,7 +521,7 @@ class DesktopAdapter(ProviderAdapter):
             "mss_installed": mss_available(),
             "mss_version": mss_version(),
             "fake": self.fake,
-            "simulated": bool(self.fake),
+            "simulated": self.simulated,
             "capture_backend": (getattr(self._grabber, "kind", None) if self._grabber is not None else
                                 ("fake-synthetic" if self.fake else ("mss" if mss_available() else None))),
             "monitors": monitors,
@@ -517,7 +564,7 @@ class DesktopAdapter(ProviderAdapter):
                 "connection": st.connection if st is not None else None,
                 "count_status": st.tracker.snapshot().status.value if st is not None else None,
                 "condition": row.get("condition") if row else None,
-                "is_simulated": bool(self.fake),
+                "is_simulated": self.simulated,
                 "runtime": rt,
             })
         return out
@@ -582,7 +629,7 @@ class DesktopAdapter(ProviderAdapter):
             "detections": detections_json(dets),  # frame px
             "cards_detected": sum(1 for d in dets if d.face_up and d.rank is not None),
             "grabbed_ts": ts,
-            "simulated": bool(self.fake),
+            "simulated": self.simulated,
         }
 
     def snapshot(self, monitor: int, *, max_width: int = 1600, fmt: str = "jpeg") -> dict:
@@ -610,6 +657,6 @@ class DesktopAdapter(ProviderAdapter):
             "format": "png" if fmt == "png" else "jpeg",
             "image": data_url(small, "png" if fmt == "png" else "jpeg", 80),
             "ts": time.time(),
-            "simulated": bool(self.fake),
+            "simulated": self.simulated,
             "fake_windows": grabber.describe() if self.fake and hasattr(grabber, "describe") else None,
         }

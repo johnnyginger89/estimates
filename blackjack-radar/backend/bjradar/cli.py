@@ -1,4 +1,5 @@
-"""Command line: ``bjradar serve | simulate | benchmark | replay | record | calibrate``.
+"""Command line: ``bjradar serve | simulate | benchmark | replay | record | calibrate`` and the desktop
+watcher tools ``record-screen | evaluate-recording | render-synthetic-recording | benchmark-desktop``.
 
 ``bjradar benchmark`` is how capacity is *measured*: it runs N simulated tables
 through the real TableManager (trackers, advantage/wager rows, alerts and
@@ -365,6 +366,196 @@ def cmd_calibrate(a) -> int:
 
 
 # ---------------------------------------------------------------------- main
+
+# ---------------------------------------------------------------------- desktop watcher tools
+def _err(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+def _desktop_grabber(fake: bool):
+    from bjradar.recognition.desktop_source import MssGrabber
+
+    if fake:
+        from bjradar.recognition.desktop_fake import default_fake_screen
+
+        _err("FAKE synthetic screen (no real screen is captured): SIMULATED data")
+        return default_fake_screen()
+    return MssGrabber()
+
+
+def cmd_record_screen(a) -> int:
+    from bjradar.recognition.desktop_source import DesktopUnavailable, parse_region, region_inside
+    from bjradar.recognition.recording import convert_video, record_screen
+
+    if a.from_video:
+        if not a.out:
+            _err("--out DIR is required")
+            return 2
+        try:
+            crop = parse_region(a.crop) if a.crop else None
+            meta = convert_video(a.from_video, a.out, fps=a.fps, crop=crop, start_s=a.start_s,
+                                 max_s=a.minutes * 60.0 if a.minutes_given else None, image_format=a.format,
+                                 jpeg_quality=a.jpeg_quality, overwrite=a.overwrite, log=_err)
+        except (ValueError, FileNotFoundError, FileExistsError) as exc:
+            _err(f"cannot convert the video: {exc}")
+            return 2
+        _err(f"done: {meta['frames']} frames in {a.out}")
+        _print({k: meta[k] for k in ("frames", "fps", "frame_size", "bytes", "source")})
+        return 0
+    try:
+        grabber = _desktop_grabber(a.fake)
+        mons = grabber.monitors()
+    except DesktopUnavailable as exc:
+        _err(f"screen capture not available: {exc}")
+        return 2
+    if a.list_monitors:
+        _print([m.to_dict() for m in mons])
+        return 0
+    if not a.out:
+        _err("--out DIR is required")
+        return 2
+    if a.table:
+        from bjradar.config import Settings
+        from bjradar.providers.desktop import load_desktop_config
+
+        cfgs = {t.id: t for t in load_desktop_config(Settings().resolved_desktop_config())}
+        if a.table not in cfgs:
+            _err(f"unknown desktop table {a.table!r} (configured: {sorted(cfgs)})")
+            return 2
+        monitor, region = cfgs[a.table].monitor, tuple(cfgs[a.table].region)
+    else:
+        if not a.region:
+            _err("--region x,y,w,h (or --table ID) is required; see --list-monitors")
+            return 2
+        monitor, region = a.monitor, parse_region(a.region)
+    mon = next((m for m in mons if m.index == monitor), None)
+    if mon is None:
+        _err(f"monitor {monitor} not found; monitors: {[m.index for m in mons]}")
+        return 2
+    if not region_inside(region, mon):
+        _err(f"region {region} is not inside monitor {monitor} ({mon.width}x{mon.height})")
+        return 2
+    _err("Read-only screen recording: only pixels of the region are copied; nothing is clicked or typed. "
+         "Record only windows you are allowed to record. Press Ctrl+C to stop early.")
+    meta = record_screen(grabber, monitor, region, a.out, fps=a.fps, duration_s=a.minutes * 60.0,
+                         image_format=a.format, jpeg_quality=a.jpeg_quality, overwrite=a.overwrite, log=_err)
+    grabber.close()
+    _err(f"done: {meta['frames']} frames in {a.out}")
+    _print({k: meta.get(k) for k in ("frames", "fps", "frame_size", "bytes", "capture_errors", "blank_frames")})
+    return 0
+
+
+def cmd_evaluate_recording(a) -> int:
+    from bjradar.recognition.profiles import ProfileError, resolve_profile
+    from bjradar.recognition.recording import evaluate_recording, format_report, load_truth
+
+    try:
+        from bjradar.config import Settings
+
+        profile = resolve_profile(a.profile, Settings().resolved_desktop_profiles_dir())
+    except ProfileError as exc:
+        _err(str(exc))
+        return 2
+    truth = load_truth(a.truth) if a.truth else None
+    if truth is None and (Path(a.dir) / "truth.jsonl").is_file() and not a.no_truth:
+        truth = load_truth(Path(a.dir) / "truth.jsonl")
+        _err("using truth.jsonl found in the recording directory")
+    rep = evaluate_recording(a.dir, profile, truth=truth, overlays=a.overlays, overlay_dir=a.overlay_dir,
+                             joined_at_shoe_start=a.joined_at_shoe_start,
+                             use_tesseract=False if a.no_tesseract else None, progress=_err,
+                             max_frames=a.max_frames)
+    if a.json:
+        _print(rep)
+    else:
+        print(format_report(rep))
+    return 0
+
+
+def cmd_render_synthetic_recording(a) -> int:
+    from bjradar.recognition.recording import render_synthetic_recording
+
+    meta = render_synthetic_recording(a.out, seed=a.seed, n_rounds=a.rounds,
+                                      seats=tuple(int(x) for x in a.seats.split(",")), noise=a.noise,
+                                      shoe_change_after=a.shoe_change_after, width=a.width, height=a.height,
+                                      image_format=a.format, overwrite=a.overwrite)
+    _err(f"SYNTHETIC recording written to {a.out} (with truth.jsonl)")
+    _print({k: meta[k] for k in ("frames", "rounds", "shoe_changes", "frame_size", "source")})
+    return 0
+
+
+def measure_desktop_cost(grabber, monitor: int, region, profile, *, frames: int = 40, fps: float = 2.0,
+                         use_tesseract: Optional[bool] = None) -> dict:
+    """CPU cost of one desktop table: grab + vision pipeline per frame, unpaced, on one thread."""
+    from bjradar.recognition.pipeline import VisionPipeline
+
+    pipe = VisionPipeline("bench", layout=profile.layout, classifier=profile.classifier(), rules=profile.rules,
+                          use_tesseract=use_tesseract)
+    grab_s: list[float] = []
+    pipe_s: list[float] = []
+    grab_cpu = pipe_cpu = 0.0
+    wall0 = time.perf_counter()
+    for i in range(frames):
+        c0, t0 = time.process_time(), time.perf_counter()
+        img = grabber.grab(monitor, tuple(region))
+        c1, t1 = time.process_time(), time.perf_counter()
+        pipe.process_frame(img, float(i) / fps)
+        c2, t2 = time.process_time(), time.perf_counter()
+        grab_s.append(t1 - t0)
+        pipe_s.append(t2 - t1)
+        grab_cpu += c1 - c0
+        pipe_cpu += c2 - c1
+    wall = time.perf_counter() - wall0
+    cores = os.cpu_count() or 1
+    # process CPU time (all threads: OpenCV parallelises internally, so this can exceed wall time)
+    per_frame_cpu = (grab_cpu + pipe_cpu) / frames
+    pct = per_frame_cpu * fps * 100.0
+    return {
+        "frames": frames,
+        "frame_size": [int(region[2]), int(region[3])],
+        "grab_ms": round(1000 * sum(grab_s) / frames, 1),
+        "pipeline_ms": round(1000 * sum(pipe_s) / frames, 1),
+        "grab_cpu_ms": round(1000 * grab_cpu / frames, 1),
+        "pipeline_cpu_ms": round(1000 * pipe_cpu / frames, 1),
+        "cpu_ms_per_frame": round(1000 * per_frame_cpu, 1),
+        "wall_ms_per_frame": round(1000 * wall / frames, 1),
+        "fps": fps,
+        "cpu_pct_of_one_core_per_table": round(pct, 1),
+        "cpu_cores": cores,
+        "max_tables_at_50pct_of_all_cores": int((0.5 * cores * 100.0) // max(pct, 1e-6)),
+    }
+
+
+def cmd_benchmark_desktop(a) -> int:
+    from bjradar.recognition.desktop_source import parse_region
+    from bjradar.recognition.profiles import resolve_profile
+
+    if a.fake:
+        # lockstep fake screen: every grab shows the next frame of a busy synthetic session (cards on the table)
+        from bjradar.recognition.desktop_fake import FakeWindow, SyntheticScreen, session_steps
+        from bjradar.recognition.synth import generate_session
+
+        w, h = (parse_region(a.region)[2:] if a.region else (1200, 675))
+        sess = generate_session(seed=1, n_rounds=10, seats=(1, 2, 3, 4, 5, 6, 7), frames_per_step=1, clear_frames=1)
+        win = FakeWindow("bench", 1, 0, 0, w, h, noise="medium", script=session_steps(sess))
+        grabber = SyntheticScreen({1: (w, h + 40)}, [win], mode="lockstep")
+        _err("FAKE synthetic screen (no real screen is captured): SIMULATED data")
+        monitor, region = 1, win.content_region
+    else:
+        grabber = _desktop_grabber(False)
+        if not a.region:
+            _err("--region x,y,w,h is required")
+            return 2
+        monitor, region = a.monitor, parse_region(a.region)
+    res = measure_desktop_cost(grabber, monitor, region, resolve_profile(a.profile), frames=a.frames, fps=a.fps)
+    res["capture_backend"] = getattr(grabber, "kind", "?")
+    if a.fake:
+        res["note"] = ("fake screen: grab_ms is rendering the synthetic table, not a screen grab; "
+                       "pipeline_ms / cpu_ms_per_frame include it - compare pipeline_ms")
+    grabber.close()
+    _print(res)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="bjradar", description="Blackjack Radar - shoe monitoring, counting and EV analytics (hypothetical wagers only)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -435,11 +626,67 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--workers", type=int, default=1)
     s.add_argument("--penetration", type=float)
     s.set_defaults(func=cmd_calibrate)
+
+    s = sub.add_parser("record-screen", help="record a screen region (read-only) or convert a video to a frame directory")
+    s.add_argument("--list-monitors", action="store_true", help="print the monitors and exit")
+    s.add_argument("--monitor", type=int, default=1)
+    s.add_argument("--region", help="x,y,w,h in the monitor's screen coordinates")
+    s.add_argument("--table", help="use the region of this desktop table id (desktop_tables.json)")
+    s.add_argument("--minutes", type=float, default=None, help="recording length (default 15)")
+    s.add_argument("--fps", type=float, default=2.0)
+    s.add_argument("--out", help="output directory (must be empty or new)")
+    s.add_argument("--format", default="png", choices=["png", "jpg"])
+    s.add_argument("--jpeg-quality", type=int, default=95)
+    s.add_argument("--overwrite", action="store_true")
+    s.add_argument("--from-video", help="convert a screen recording (mp4 / mov / mkv) instead of recording")
+    s.add_argument("--crop", help="(video) x,y,w,h crop of the table area in video pixels")
+    s.add_argument("--start-s", type=float, default=0.0, help="(video) start offset in seconds")
+    s.add_argument("--fake", action="store_true", help=argparse.SUPPRESS)  # development: fake synthetic screen
+    s.set_defaults(func=cmd_record_screen)
+
+    s = sub.add_parser("evaluate-recording", help="run the vision pipeline over a frame directory and report accuracy")
+    s.add_argument("dir")
+    s.add_argument("--profile", required=True, help="profile name or directory")
+    s.add_argument("--truth", help="truth.jsonl (default: DIR/truth.jsonl if present)")
+    s.add_argument("--no-truth", action="store_true", help="ignore DIR/truth.jsonl")
+    s.add_argument("--overlays", type=int, default=0, help="write N detection overlay images")
+    s.add_argument("--overlay-dir", help="where to write overlays (default DIR/overlays)")
+    s.add_argument("--joined-at-shoe-start", action="store_true", help="the recording starts with a fresh shoe")
+    s.add_argument("--no-tesseract", action="store_true", help="banner detection without Tesseract")
+    s.add_argument("--max-frames", type=int)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_evaluate_recording)
+
+    s = sub.add_parser("render-synthetic-recording", help="write a SYNTHETIC frame directory + truth.jsonl (evaluator test data)")
+    s.add_argument("--out", required=True)
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--rounds", type=int, default=4)
+    s.add_argument("--seats", default="1,3,5")
+    s.add_argument("--noise", default="clean", choices=["clean", "medium", "heavy"])
+    s.add_argument("--shoe-change-after", type=int, default=2)
+    s.add_argument("--width", type=int, default=1600)
+    s.add_argument("--height", type=int, default=900)
+    s.add_argument("--format", default="png", choices=["png", "jpg"])
+    s.add_argument("--overwrite", action="store_true")
+    s.set_defaults(func=cmd_render_synthetic_recording)
+
+    s = sub.add_parser("benchmark-desktop", help="measure the CPU cost of one desktop table (grab + recognition)")
+    s.add_argument("--monitor", type=int, default=1)
+    s.add_argument("--region", help="x,y,w,h")
+    s.add_argument("--profile", default="synthetic-demo")
+    s.add_argument("--frames", type=int, default=40)
+    s.add_argument("--fps", type=float, default=2.0, help="capture rate the CPU share is computed for")
+    s.add_argument("--fake", action="store_true", help="use the fake synthetic screen (no display needed)")
+    s.set_defaults(func=cmd_benchmark_desktop)
     return p
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "func", None) is cmd_record_screen:
+        args.minutes_given = args.minutes is not None
+        if args.minutes is None:
+            args.minutes = 15.0
     return int(args.func(args) or 0)
 
 

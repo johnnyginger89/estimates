@@ -72,6 +72,33 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def host_name(host_header: str) -> str:
+    """Host name of a ``Host`` header value (port and IPv6 brackets removed, lower case)."""
+    h = (host_header or "").strip().lower()
+    if h.startswith("["):
+        return h[1:h.find("]")] if "]" in h else h[1:]
+    if h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def host_trusted(host_header: str, extra: Iterable[str] = ()) -> bool:
+    """Whether a ``Host`` header names this computer directly: ``localhost`` (or ``*.localhost``), an IP
+    address, or a configured name. Any other name may be a DNS-rebinding page (its own domain resolving to
+    127.0.0.1: same origin from the browser's view, loopback from the server's), so it is refused."""
+    name = host_name(host_header)
+    if not name:
+        return False
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return name in {host_name(e) for e in extra if e and e.strip() not in ("0.0.0.0", "::")}
+
+
 class PaperEnable(BaseModel):
     enabled: bool
 
@@ -497,25 +524,31 @@ def create_app(
     # ================================================================== frontend (SPA)
     # ================================================================== desktop watcher (read-only screen regions)
     def _desktop(request: Request):
+        # every desktop endpoint (screen images, the watched regions) is refused under a foreign Host name
+        if not host_trusted(request.headers.get("host", ""), [settings.host, *settings.allowed_hosts]):
+            raise HTTPException(403, "untrusted Host header: the desktop endpoints answer only to localhost, an IP "
+                                     "address or a name listed in BJR_ALLOWED_HOSTS (DNS-rebinding guard)")
         reg = _state(request).registry
         if reg is None or "desktop" not in reg:
             raise HTTPException(404, "desktop provider not available")
         return reg.get("desktop")
+
+    def _require_local(request: Request, what: str) -> None:
+        host = request.client.host if request.client is not None else ""
+        if not settings.desktop_allow_remote and not _is_loopback(host):
+            raise HTTPException(403, f"{what} (set BJR_DESKTOP_ALLOW_REMOTE=true to override)")
 
     def _require_capture(request: Request, adapter) -> None:
         """Screen pixels leave the process only when capture is authorised and enabled, and (by default)
         only to a client on this computer."""
         if not adapter.enabled:
             raise HTTPException(403, f"screen capture not allowed: {adapter.blocker or 'desktop provider disabled'}")
-        host = request.client.host if request.client is not None else ""
-        if not settings.desktop_allow_remote and not _is_loopback(host):
-            raise HTTPException(403, "screen images are only served to this computer (set BJR_DESKTOP_ALLOW_REMOTE=true "
-                                     "to override)")
+        _require_local(request, "screen images are only served to this computer")
 
     @app.get("/api/desktop/status")
     async def desktop_status(request: Request) -> dict:
         adapter = _desktop(request)
-        out = await asyncio.to_thread(adapter.status)
+        out = await asyncio.to_thread(adapter.capture_status)
         m = _state(request).manager
         out["tables_configured"] = len(adapter.tables)
         out["tables_monitored"] = sum(1 for t in m.tables.values() if t.adapter_key == "desktop")
@@ -550,6 +583,7 @@ def create_app(
         adapter = _desktop(request)
         if not adapter.enabled:
             raise HTTPException(403, f"desktop tables cannot be changed: {adapter.blocker or 'provider disabled'}")
+        _require_local(request, "the watched screen regions can only be changed from this computer")
         body = _require_object(body)
         items = body.get("tables")
         if not isinstance(items, list):
@@ -560,7 +594,7 @@ def create_app(
                 tables.append(DesktopTableConfig.model_validate(item))
             except ValidationError as exc:
                 raise HTTPException(422, [{**e, "loc": ["body", "tables", i, *e.get("loc", ())]} for e in _errors(exc)])
-        errors, warnings = await asyncio.to_thread(adapter.validate, tables)
+        errors, warnings = await asyncio.to_thread(lambda: adapter.validate(tables, names_only=True))
         if errors:
             raise HTTPException(422, [{"loc": ["body", "tables"], "msg": e, "type": "desktop_table"} for e in errors])
         diff = await adapter.apply_tables(tables, _state(request).manager)
@@ -578,6 +612,11 @@ def create_app(
             raise HTTPException(422, "max_width must be an integer")
         max_width = min(max(max_width, 160), 3840)
         override = {k: v for k, v in body.items() if k in ("monitor", "region", "profile", "name")} or None
+        if override is not None and "profile" in override:
+            from ..recognition.profiles import is_profile_name
+
+            if not is_profile_name(str(override["profile"])):
+                raise HTTPException(422, "profile must be a profile name, not a path")
         if override is None and table_id not in adapter.tables:
             raise HTTPException(404, f"unknown desktop table {table_id!r}")
         try:

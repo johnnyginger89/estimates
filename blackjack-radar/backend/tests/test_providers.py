@@ -369,7 +369,7 @@ def test_build_registry_lists_every_provider():
     s = Settings(providers_enabled=["simulated"], database_url="none", sim_tables=4)
     reg = build_registry(s)
     keys = [a.key for a in reg.all()]
-    assert set(keys) == {"simulated", "vision_sim", "replay", "structured_feed", "screen", "pragmatic", "evolution", "playtech"}
+    assert set(keys) == {"simulated", "vision_sim", "replay", "structured_feed", "screen", "desktop", "pragmatic", "evolution", "playtech"}
     assert [a.key for a in reg.enabled()] == ["simulated"]
     vis = reg.get("vision_sim")
     assert not vis.enabled and "BJR_PROVIDERS_ENABLED" in vis.blocker

@@ -11,7 +11,8 @@ blackjack-radar/
     bjradar/ev/            advantage model (analytic prior + MC calibration), uncertainty, classification
     bjradar/betting/       bet sizing (flat / ramp / fractional Kelly), limits, risk of ruin
     bjradar/recognition/   OpenCV card recognition, frame tracker (dedup), shuffle-banner OCR, Playwright frame source
-    bjradar/providers/     provider adapters (simulated, replay, structured feed, screen/vision, disabled real providers)
+    bjradar/providers/     provider adapters (simulated, replay, structured feed, screen/vision, desktop/vision, disabled real providers)
+    bjradar/profiles/      built-in desktop table profiles (synthetic-demo, pragmatic-UNCALIBRATED)
     bjradar/monitor/       TableManager: asyncio workers, health, reconnection, latency, resource monitoring
     bjradar/storage/       SQLAlchemy async persistence (SQLite default, PostgreSQL via DATABASE_URL)
     bjradar/alerts/        alert rules, dedup, staleness guard, channels (browser WS, desktop, Telegram)
@@ -124,20 +125,55 @@ blackjack-radar/
 * `bjradar.recognition.screen_source.PlaywrightFrameSource(url, selector, fps)` — async iterator of frames from a
   page the user is authorised to view. Never logs in, never automates clicks on wagering controls.
 
+* `bjradar.recognition.desktop_source` — read-only capture of a rectangle of the user's own screen with `mss`
+  (one `mss` instance per thread). `MssGrabber.monitors() -> [MonitorInfo]`, `grab(monitor, Region) -> BGR frame`
+  (the region is relative to the monitor and must lie inside it, else `DesktopCaptureError`; HiDPI: captured
+  pixels / region width is recorded as `pixel_scale`). `DesktopFrameSource(grabber, monitor, region, fps)`
+  yields `(ts, frame, blank)`; consecutive grab failures or a region blank (uniform / black) for longer than
+  `max_blank_s`, or a frozen picture (consecutive captures identical within a mean grey difference of 0.05 on a
+  sub-sampled signature, for `max_frozen_s` = max(5 s, 10 / fps) and at least `max_frozen_frames` captures:
+  stalled stream, paused / throttled tab, stuck capture) raise `DesktopCaptureError` (a `ConnectionError`), so
+  the manager sends `ConnectionLost` (count invalid) and reconnects. Blank frames are passed to the pipeline as
+  view gaps and are never counted. No input, window-management or browser module is
+  imported (a test checks the imports).
+* `bjradar.recognition.desktop_fake` — `SyntheticScreen` fake grabber (monitors + `FakeWindow`s of synthetic
+  tables, `lockstep` or `realtime`), `default_fake_screen()`; used by tests and `BJR_DESKTOP_FAKE=synthetic`.
+* `bjradar.recognition.profiles` — table profiles: a directory with `profile.json` (`{name, calibrated, notes,
+  recommended_min_width?}`), `layout.json` (`TableLayout`, normalised ROIs), `rules.json` (`TableRules`) and
+  optional `templates.npz` (rank templates). `resolve_profile(ref, user_dir)` looks in `BJR_DESKTOP_PROFILES_DIR`
+  first, then the built-in `bjradar/profiles/`. `calibrated: false` profiles produce rows flagged `uncalibrated`.
+* `bjradar.recognition.overlay` — draws profile ROIs and detections on a frame (preview, evaluator overlays).
+* `bjradar.recognition.recording` — frame-directory recordings (`meta.json`, `frames.jsonl`, `frames/NNNNNN.png|jpg`):
+  `record_screen`, `convert_video` (phone / OBS video -> frame dir), `render_synthetic_recording` (with
+  `truth.jsonl`), `evaluate_recording(dir, profile, truth=...)` -> per-round cards, status timeline, events,
+  overlays and accuracy metrics (cards correct / missed / wrong, rounds exact, VALID-and-wrong rounds). Truth
+  rounds are aligned to detected rounds by content (monotone DP on correctly read cards), reported in
+  `round_alignment`; truth rounds with no detected round are `rounds_not_detected` (their cards counted as
+  missed), detected rounds with no truth round count as wrong. `record_screen` labels a fake-grabber recording
+  `source: "fake-screen", simulated: true`; `convert_video` refuses a crop not completely inside the video.
+
 ## providers
 
 * `bjradar.providers.base`
   * `TableDescriptor` (pydantic): `table_id` (unique, ours), `provider`, `provider_table_id`, `physical_key`
     (dedupe key across casinos), `table_name`, `casino`, `url`, `min_bet`, `max_bet`, `currency`, `players`,
     `seats_total`, `seats_available`, `variant`, `rules: TableRules`, `phase`, `shoe_status`, `is_simulated`,
-    `source: EventSource`.
+    `source: EventSource`, `profile: str|None`, `uncalibrated: bool` (desktop tables on an uncalibrated profile:
+    `evaluate_table` adds `UNCALIBRATED_BLOCKER`, the row is grey with wager 0 and the alert engine emits nothing).
   * `ProviderAdapter` ABC: `key`, `name`, `simulated: bool`, `enabled: bool`, `blocker: str|None`,
     `async discover() -> list[TableDescriptor]`, `async stream(table) -> AsyncIterator[TableEvent | TableDescriptor]`
     (descriptor items are metadata updates), `async close()`.
   * `ProviderRegistry` — register/get adapters; disabled adapters are listed with their blocker text.
 * Adapters: `simulated` (enabled by default; real game simulation, labelled), `replay` (JSONL files),
   `structured_feed` (generic authorised JSON WebSocket/HTTP feed with a field-mapping config), `screen`
-  (vision on a permitted page; disabled until configured + authorisation acknowledged), `pragmatic`,
+  (vision on a permitted page; disabled until configured + authorisation acknowledged), `desktop` (vision on
+  regions of the user's own screen where the user opened the tables; off unless `BJR_DESKTOP_AUTHORIZED=true`
+  and listed in `BJR_PROVIDERS_ENABLED`; table list in `BJR_DESKTOP_CONFIG`, default
+  `<data dir>/desktop_tables.json` = `{"version": 1, "tables": [{id, name, monitor, region: [x,y,w,h], profile,
+  enabled}]}`; one `VisionPipeline` per table run in a worker thread under `BJR_WORKER_LIMIT`; table ids
+  `desktop-<id>`, physical key `desktop:<id>`, source `vision`, `is_simulated` only with the fake screen;
+  `DesktopAdapter.apply_tables()` adds / removes / restarts only the changed tables via
+  `TableManager.remove_table()` / `replace_descriptor()`), `pragmatic`,
   `evolution`, `playtech` (disabled; blocker documented).
 
 ## API (FastAPI, prefix `/api`; WebSocket `/ws`)
@@ -168,6 +204,31 @@ actions included (send `{}`). `/ws` handshakes from foreign origins are closed w
 * `GET /api/analytics/summary` -> `{tables: TableAnalytics[], overall}`;
   `GET /api/analytics/export.csv?kind=shoes|cards|history|paper|alerts|tables`
 * `GET /api/ev/models` -> calibration status per rule set.
+* Desktop watcher (`desktop` provider). Snapshot and preview images are served to, and `PUT /api/desktop/tables`
+  is accepted from, loopback clients only unless `BJR_DESKTOP_ALLOW_REMOTE=true` (else 403); capture endpoints
+  return 403 while the provider is not enabled / authorised. Every `/api/desktop/*` request whose `Host` header is
+  not `localhost` / `*.localhost`, an IP literal, `BJR_HOST` or a name in `BJR_ALLOWED_HOSTS` gets 403 (DNS-
+  rebinding guard: a rebinding page is same-origin and loopback, but its `Host` is its own domain name). Over the
+  API, profiles are referenced by name only (no directory paths; 422).
+  * `GET /api/desktop/status` -> `{provider_enabled, available, blocker, authorized, mss_installed, mss_version,
+    fake, simulated, capture_backend, monitors: [{index, left, top, width, height, primary, pixel_scale}],
+    monitor_error, fps, ..., tables_configured, tables_monitored, worker_limit}`
+  * `GET /api/desktop/profiles` -> `[{key, name, calibrated, notes, builtin, rules_confirmed, rules_label,
+    recommended_min_width, error?}]`
+  * `POST /api/desktop/snapshot {monitor, max_width?=1600, format?="jpeg"|"png"}` -> `{monitor, monitor_width,
+    monitor_height, image_width, image_height, scale, pixel_scale, format, image: data URL, ts, simulated}`
+    (screen coordinate = image px x `scale`); 404 unknown monitor, 503 capture failure
+  * `GET /api/desktop/tables` -> `{tables: DesktopTableView[], config_path, config_error?}` (config + profile
+    status + row state + runtime `{state, frames, blank_frames, frozen_frames, capture_errors, grab_ms, pipeline_ms,
+    cpu_pct_of_core, frame_size, last_error}`)
+  * `PUT /api/desktop/tables {tables: DesktopTableConfig[]}` -> `{tables, warnings, applied: {added, removed,
+    restarted, renamed}, config_path}`; 422 `[{loc, msg, type}]` on invalid input (duplicate ids, unknown
+    profile or a profile path, region too small or outside its monitor, too many tables, two enabled regions on
+    one monitor overlapping by more than 50 % of the smaller one - the same window marked twice; a smaller
+    overlap is a warning); saved atomically and applied without restarting other tables
+  * `POST /api/desktop/tables/{id}/preview {monitor?, region?, profile?, name?, max_width?}` -> one fresh capture
+    through a throw-away pipeline: `{table_id, name, profile, calibrated, monitor, region, image (ROIs and
+    detections drawn), detections, ...}`; body fields override the saved table (unsaved rectangle)
 
 `TableRow`:
 ```json
@@ -180,14 +241,15 @@ actions included (send `{}`). `/ws` handshakes from foreign origins are closed w
   "connection": "connected" | "reconnecting" | "disconnected",
   "last_update_ts": 1700000000.0, "staleness_s": 0.4, "stale": false, "latency_ms": 12.5,
   "count": { /* CountSnapshot.to_dict() */ },
-  "advantage": { /* AdvantageEstimate */ },
+  "advantage": { /* AdvantageEstimate */ } | null,   /* null for uncalibrated desktop tables */
   "wager": { /* WagerSuggestion */ },
   "condition": "green" | "yellow" | "red" | "grey", "condition_reason": "…",
   "sources": [{"casino": "…", "url": "…"}],
   "source": "structured" | "vision" | "simulated" | "replay" | "manual", "is_replay": false,
   "source_lag_s": 0.2,   /* how far the source's own event timestamps trail wall clock; large lag => stale */
   "monitor_state": "…", "recovered": false, "events_per_s": 3.1, "events_total": 812,
-  "reconnect_attempts": 0, "last_error": null
+  "reconnect_attempts": 0, "last_error": null,
+  "profile": null, "uncalibrated": false   /* desktop tables: profile key; true => grey, no recommendation, no alerts */
 }
 ```
 
@@ -197,3 +259,25 @@ WebSocket `/ws` messages (JSON): `{"type":"snapshot","tables":[TableRow]}` on co
 
 `Alert`: `{id, ts, kind: "true_count"|"advantage"|"new_shoe"|"count_invalid"|"disconnect"|"test",
   table_id, table_name, severity: "info"|"warning"|"opportunity", message, url, is_simulated, channels: [..]}`.
+
+## frontend: Screen tables page (`/screen`)
+
+`frontend/src/pages/ScreenTables.tsx` drives the desktop endpoints above; it never talks to a casino site.
+* Status panel from `GET /api/desktop/status` (polled every 5 s); when the provider is not enabled / authorised
+  only the blocker and the start scripts are shown and no snapshot is requested.
+* Region editor: a snapshot of the chosen monitor (`POST /api/desktop/snapshot`, max_width 1600) with the
+  configured regions (and, on the fake screen, the FAKE windows) drawn on it. Dragging on it creates a table,
+  dragging a box moves it, arrow keys nudge it. The maths is in `frontend/src/lib/regionMath.ts`:
+  `screen = css_px * (image_width / displayed_width) * snapshot.scale`, rounded and clamped into the monitor
+  (the backend rejects, never crops, a region outside the monitor); client-side checks mirror the backend
+  (id pattern, unique ids, >= 160x90, inside the monitor, known profile, no two enabled regions over the same
+  window). Pointer positions are measured against the snapshot `<img>` (the padding box), not the bordered
+  canvas div. When capture is unavailable the region panel shows `monitor_error` with platform hints.
+* Edits stay a draft until **Save & apply** (`PUT /api/desktop/tables`, whole list); Start / Stop toggle
+  `enabled` on the saved list. `GET /api/desktop/tables` is polled every 2 s for state, count status,
+  condition, frames, last frame time and the CPU estimate per table. `useApi().setData` (used with the save
+  response) aborts a poll still in flight, so a stale poll can never overwrite just-saved values.
+* **Preview** posts the draft geometry (`monitor, region, profile, name`) to
+  `POST /api/desktop/tables/{id}/preview` and shows the overlay image and detected ranks.
+* Dashboard and table detail label rows with `source == "vision"` as `VISION` and rows with
+  `uncalibrated: true` as `UNCALIBRATED` (plus `SIM` when the fake screen is used).

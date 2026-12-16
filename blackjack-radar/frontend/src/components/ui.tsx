@@ -70,6 +70,27 @@ export function ReplayBadge() {
   );
 }
 
+/** Row read by computer vision from screen pixels (a real observation unless also SIMULATED). */
+export function VisionBadge() {
+  return (
+    <Chip color={COLORS.accent} title="Read by computer vision from screen captures (card recognition can miss or misread cards).">
+      VISION
+    </Chip>
+  );
+}
+
+/** Row read with a recognition profile that has not been validated on real recordings. */
+export function UncalibratedBadge() {
+  return (
+    <Chip
+      color={COLORS.yellow}
+      title="UNCALIBRATED profile: card recognition for this game has not been validated on real recordings. No advantage, no recommendation, no alerts."
+    >
+      UNCALIBRATED
+    </Chip>
+  );
+}
+
 export function ConditionChip({ condition, reason }: { condition: Condition; reason?: string }) {
   return (
     <Chip color={CONDITION_COLOR[condition]} title={reason || CONDITION_LABEL[condition]}>

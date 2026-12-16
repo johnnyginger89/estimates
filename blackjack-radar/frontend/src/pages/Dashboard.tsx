@@ -32,6 +32,8 @@ import {
   RangeBar,
   ReplayBadge,
   SimBadge,
+  UncalibratedBadge,
+  VisionBadge,
   SortTh,
   StatTile,
   Toggle,
@@ -244,6 +246,8 @@ function TableRowView({ row, age, onOpen }: { row: EffectiveRow; age: number | n
           <span className="truncate font-medium text-fg">{row.table_name}</span>
           {row.is_simulated ? <SimBadge compact /> : null}
           {isReplayRow(row) ? <ReplayBadge /> : null}
+          {row.source === "vision" ? <VisionBadge /> : null}
+          {row.uncalibrated ? <UncalibratedBadge /> : null}
         </div>
         <div className="text-[10.5px] text-fg-mute font-mono leading-none truncate">
           {row.rules_label}

@@ -26,6 +26,8 @@ fast = ["numba>=0.59"]
 postgres = ["asyncpg>=0.29"]
 browser = ["playwright>=1.42"]
 ocr = ["pytesseract>=0.3.10"]
+# desktop watcher: read-only screenshots of regions of your own screen
+desktop = ["mss>=9"]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [project.scripts]
@@ -33,6 +35,9 @@ bjradar = "bjradar.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["bjradar*"]
+
+[tool.setuptools.package-data]
+bjradar = ["profiles/*/*.json", "profiles/*/*.npz"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

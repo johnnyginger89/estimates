@@ -44,7 +44,9 @@ def _looping_script(seed: int, *, decks: int = 6, frames_per_step: int = 3) -> I
     first = True
     while True:
         seats = tuple(sorted(rng.sample(range(1, 8), rng.randint(2, 4))))
-        s = generate_session(seed=rng.randrange(1 << 30), n_rounds=rng.randint(3, 6), seats=seats, decks=decks,
+        # the first shoe is joined part-way (count incomplete) and kept short so a new shoe comes soon
+        n_rounds = rng.randint(1, 2) if first else rng.randint(3, 6)
+        s = generate_session(seed=rng.randrange(1 << 30), n_rounds=n_rounds, seats=seats, decks=decks,
                              hole_card=True, burn="face_down", frames_per_step=frames_per_step, clear_frames=5)
         if not first:
             yield TableVisualState(cut_card=True), 4

@@ -223,6 +223,10 @@ export interface TableRow {
   source?: string;
   /** additive: true when the row replays a recorded session (never live data) */
   is_replay?: boolean;
+  /** additive (desktop watcher): recognition profile of a screen-region table */
+  profile?: string | null;
+  /** additive (desktop watcher): read with an uncalibrated profile -> grey, no recommendation, no alerts */
+  uncalibrated?: boolean;
 }
 
 /** One point of ShoeTracker.history */
@@ -702,3 +706,192 @@ export type WsMessage =
   | { type: "table_update"; table: TableRow }
   | { type: "alert"; alert: Alert }
   | { type: "system"; system: SystemStats };
+
+// ------------------------------------------------------------------ desktop watcher (/api/desktop/*)
+
+/** One monitor; regions are in its screen coordinates (physical px on Windows/Linux, points on macOS). */
+export interface DesktopMonitor {
+  index: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  primary: boolean;
+  /** captured pixels per screen coordinate (2 on a Retina display); null until measured */
+  pixel_scale: number | null;
+}
+
+/** FAKE screen windows (only with BJR_DESKTOP_FAKE=synthetic): where the synthetic tables are */
+export interface DesktopFakeWindow {
+  name: string;
+  monitor: number;
+  region: [number, number, number, number];
+  fake: true;
+}
+
+export interface DesktopStatus {
+  provider_enabled: boolean;
+  /** capture possible now (enabled and monitors readable) */
+  available: boolean;
+  blocker: string | null;
+  authorized: boolean;
+  mss_installed: boolean;
+  mss_version: string | null;
+  /** "synthetic" when the dev/test fake screen is used (rows are SIMULATED) */
+  fake: "synthetic" | null;
+  simulated: boolean;
+  capture_backend: string | null;
+  monitors: DesktopMonitor[];
+  monitor_error: string | null;
+  fps: number;
+  max_tables: number;
+  recommended_max_tables: number;
+  config_path: string;
+  config_error: string | null;
+  platform: string;
+  coordinates: string;
+  fake_windows?: DesktopFakeWindow[];
+  tables_configured: number;
+  tables_monitored: number;
+  worker_limit: number;
+}
+
+export interface DesktopProfile {
+  key: string;
+  name: string;
+  calibrated: boolean;
+  notes?: string;
+  builtin: boolean;
+  has_templates?: boolean;
+  rules_confirmed?: boolean;
+  rules_label?: string;
+  recommended_min_width?: number | null;
+  path?: string;
+  /** present when the profile directory could not be loaded */
+  error?: string;
+}
+
+/** POST /api/desktop/snapshot */
+export interface DesktopSnapshotRequest {
+  monitor: number;
+  /** 160..3840, default 1600 */
+  max_width?: number;
+  format?: "jpeg" | "png";
+}
+
+export interface DesktopSnapshot {
+  monitor: number;
+  monitor_width: number;
+  monitor_height: number;
+  image_width: number;
+  image_height: number;
+  /** screen coordinates per snapshot image pixel: screen = round(image_px * scale) */
+  scale: number;
+  /** captured pixels per screen coordinate (HiDPI) */
+  pixel_scale: number;
+  format: "jpeg" | "png";
+  /** data URL */
+  image: string;
+  ts: number;
+  simulated: boolean;
+  fake_windows: DesktopFakeWindow[] | null;
+}
+
+/** One configured screen region (the PUT body items). */
+export interface DesktopTableConfig {
+  /** [A-Za-z0-9][A-Za-z0-9_-]{0,39} */
+  id: string;
+  name: string;
+  monitor: number;
+  /** x, y, w, h in the monitor's screen coordinates; at least 160x90 */
+  region: [number, number, number, number];
+  profile: string;
+  enabled: boolean;
+}
+
+export interface DesktopTableRuntime {
+  state: "idle" | "starting" | "running" | "stopped" | "disabled" | "error" | string;
+  frames: number;
+  blank_frames: number;
+  /** captures identical to the previous one (a frozen picture: connection lost after a few seconds) */
+  frozen_frames?: number;
+  capture_errors: number;
+  last_frame_ts: number | null;
+  last_error: string | null;
+  grab_ms: number | null;
+  pipeline_ms: number | null;
+  /** estimate from wall time: (grab + recognition) x fps, % of one core */
+  cpu_pct_of_core: number | null;
+  frame_size: [number, number] | null;
+  profile_error: string | null;
+}
+
+export interface DesktopTableView extends DesktopTableConfig {
+  /** id of the monitored table (TableRow.table_id), "desktop-<id>" */
+  table_id: string;
+  calibrated: boolean;
+  profile_name: string;
+  profile_error: string | null;
+  rules_confirmed: boolean;
+  monitoring: boolean;
+  monitor_state: string | null;
+  connection: ConnectionState | null;
+  count_status: CountStatus | null;
+  condition: Condition | null;
+  is_simulated: boolean;
+  runtime: DesktopTableRuntime;
+}
+
+export interface DesktopTablesResponse {
+  tables: DesktopTableView[];
+  config_path: string;
+  config_error?: string | null;
+}
+
+export interface DesktopTablesSaveResponse {
+  tables: DesktopTableView[];
+  warnings: string[];
+  applied: { added: string[]; removed: string[]; restarted: string[]; renamed: string[] };
+  config_path: string;
+}
+
+/** POST /api/desktop/tables/{id}/preview body: all optional; fields override the saved table (unsaved rectangle) */
+export interface DesktopPreviewRequest {
+  monitor?: number;
+  region?: [number, number, number, number];
+  profile?: string;
+  name?: string;
+  max_width?: number;
+}
+
+export interface DesktopDetection {
+  /** x, y, w, h in frame pixels */
+  bbox: [number, number, number, number];
+  rank: string | null;
+  confidence: number;
+  face_up: boolean;
+}
+
+export interface DesktopPreview {
+  table_id: string;
+  name: string;
+  profile: string;
+  calibrated: boolean;
+  monitor: number;
+  region: [number, number, number, number];
+  /** data URL with the profile regions and detections drawn */
+  image: string;
+  image_width: number;
+  image_height: number;
+  frame_width: number;
+  frame_height: number;
+  /** frame pixels per image pixel */
+  image_scale: number;
+  /** frame pixels per screen coordinate */
+  pixel_scale: number;
+  blank: boolean;
+  detections: DesktopDetection[];
+  cards_detected: number;
+  grabbed_ts: number;
+  simulated: boolean;
+}

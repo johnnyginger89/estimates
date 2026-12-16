@@ -66,7 +66,7 @@ def test_health_system_providers(client):
         assert k in s
     assert s["db_url_kind"] == "none"
     provs = {p["key"]: p for p in client.get("/api/providers").json()}
-    assert set(provs) == {"simulated", "vision_sim", "replay", "structured_feed", "screen", "pragmatic", "evolution", "playtech"}
+    assert set(provs) == {"simulated", "vision_sim", "replay", "structured_feed", "screen", "desktop", "pragmatic", "evolution", "playtech"}
     for p in provs.values():
         assert set(p) >= {"key", "name", "enabled", "simulated", "status", "blocker", "tables"}
     # 14 offerings: one merged at discovery (same physical key), one later by card fingerprint

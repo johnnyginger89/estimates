@@ -11,6 +11,9 @@ providers only, in-memory database, temporary data dir), which serves
 * a test alert is sent from the Alerts page and arrives in the live feed
 * a small simulation runs to completion from the Simulator page
 * analytics, settings and providers render real backend payloads
+* Screen tables (FAKE synthetic screen): two regions are dragged on the snapshot, saved and
+  previewed; the calibrated one becomes VALID and both appear on the dashboard labelled
+  VISION / SIMULATED (and UNCALIBRATED for the placeholder profile)
 
 Fails (exit 1) on any uncaught page error, console error or failed /api call.
 Screenshots go to ``frontend/screenshots/live-*.png``.
@@ -22,6 +25,7 @@ Env:    BJR_E2E_PORT (default 8799), PLAYWRIGHT_CHROMIUM (browser executable)
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +66,49 @@ def wait_http(url: str, timeout: float = 40.0) -> None:
     raise RuntimeError(f"backend did not become ready at {url}")
 
 
+def screen_tables(page: Page) -> None:
+    """Mark two fake windows on the snapshot by dragging, save, preview, wait for a VALID count."""
+    page.goto(f"{BASE}/screen")
+    page.get_by_text("FAKE SCREEN.").wait_for(timeout=10000)
+    canvas = page.get_by_test_id("region-canvas")
+    canvas.wait_for(timeout=20000)
+    status = page.request.get(f"{BASE}/api/desktop/status").json()
+    mw, mh = status["monitors"][0]["width"], status["monitors"][0]["height"]
+    wins = [w for w in status["fake_windows"] if w["monitor"] == status["monitors"][0]["index"]][:2]
+    for i, (win, name, profile) in enumerate(zip(wins, ("E2E fake A", "E2E fake B"), ("synthetic-demo", "pragmatic-UNCALIBRATED"))):
+        canvas.scroll_into_view_if_needed()
+        # the snapshot image (inside the canvas' 1px border) is what maps onto the monitor
+        box = page.get_by_test_id("region-canvas-image").bounding_box()
+        assert box is not None
+        x, y, w, h = win["region"]
+        # drag exactly over the window's corners (review F2: the border used to shift regions by ~3 screen px)
+        ax, ay = box["x"] + x / mw * box["width"], box["y"] + y / mh * box["height"]
+        bx, by = box["x"] + (x + w) / mw * box["width"], box["y"] + (y + h) / mh * box["height"]
+        page.mouse.move(ax, ay)
+        page.mouse.down()
+        page.mouse.move(bx, by, steps=8)
+        page.mouse.up()
+        card = page.get_by_test_id(f"table-editor-{i}")
+        card.wait_for(timeout=5000)
+        drawn = [int(card.get_by_label(f"Region {k}").input_value()) for k in "xywh"]
+        # 1 CSS px is ~1.6-3.2 screen px here: allow one CSS pixel of mouse rounding, no systematic offset
+        tol = max(2, int(mw / box["width"] + 1))
+        assert all(abs(a - b) <= tol for a, b in zip(drawn, (x, y, w, h))), f"dragged region {drawn} vs window {win['region']}"
+        card.get_by_label("Table name").fill(name)
+        for k, v in zip("xywh", (x, y, w, h)):  # exact window, as a user would type it
+            card.get_by_label(f"Region {k}").fill(str(v))
+        card.get_by_label("Profile").select_option(profile)
+    page.get_by_role("button", name="Save & apply").click()
+    page.get_by_text(re.compile("Saved: started")).wait_for(timeout=10000)
+    page.get_by_test_id("table-editor-0").get_by_role("button", name="Preview").click()
+    page.get_by_alt_text("Capture of E2E fake A with detections").wait_for(timeout=15000)
+    a = page.get_by_test_id("table-editor-0")
+    a.get_by_text("valid", exact=True).wait_for(timeout=120000)  # after the first shuffle on the fake screen
+    b = page.get_by_test_id("table-editor-1")
+    assert b.get_by_text("uncalibrated", exact=True).count() == 1
+    page.evaluate("window.scrollTo(0, 0)")
+
+
 def main() -> int:
     if not (ROOT / "dist" / "index.html").exists():
         print("frontend/dist missing: run `npm run build` first", file=sys.stderr)
@@ -73,6 +120,10 @@ def main() -> int:
         "BJR_DATA_DIR": data_dir,
         "BJR_DATABASE_URL": "none",
         "BJR_FRONTEND_DIST": str(ROOT / "dist"),
+        # desktop watcher on the FAKE synthetic screen (dev/test only; its rows are SIMULATED)
+        "BJR_PROVIDERS_ENABLED": "simulated,vision_sim,desktop",
+        "BJR_DESKTOP_AUTHORIZED": "true",
+        "BJR_DESKTOP_FAKE": "synthetic",
         "PYTHONPATH": str(BACKEND),
     }
     server = subprocess.Popen(
@@ -158,6 +209,22 @@ def main() -> int:
                     page.get_by_text(marker).first.wait_for(timeout=10000)
                     page.wait_for_timeout(800)
                     shot(name)
+
+                step("screen tables (fake synthetic screen)")
+                screen_tables(page)
+                shot("screen-tables")
+                page.get_by_role("link", name="Dashboard", exact=True).click()
+                for name in ("E2E fake A", "E2E fake B"):
+                    row = page.get_by_role("row", name=re.compile(f"^{name},"))
+                    row.wait_for(timeout=15000)
+                    assert row.get_by_text("VISION", exact=True).count() == 1, f"{name}: VISION label missing"
+                    assert row.get_by_text("SIM", exact=True).count() == 1, f"{name}: SIM label missing"
+                b = page.get_by_role("row", name=re.compile("^E2E fake B,"))
+                assert b.get_by_text("UNCALIBRATED", exact=True).count() == 1, "UNCALIBRATED label missing"
+                assert "condition grey" in (b.get_attribute("aria-label") or ""), "uncalibrated table must be grey"
+                rows = {r["table_name"]: r for r in page.request.get(f"{BASE}/api/tables").json()}
+                assert rows["E2E fake B"]["advantage"] is None, "uncalibrated table must carry no advantage estimate"
+                assert rows["E2E fake A"]["advantage"] is not None
 
             except Exception as exc:  # record, screenshot and fall through to the report
                 problems.append(f"step failed: {type(exc).__name__}: {str(exc).splitlines()[0]}")

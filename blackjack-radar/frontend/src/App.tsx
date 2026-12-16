@@ -8,6 +8,7 @@ import { Analytics } from "./pages/Analytics";
 import { Dashboard } from "./pages/Dashboard";
 import { Paper } from "./pages/Paper";
 import { Providers } from "./pages/Providers";
+import { ScreenTables } from "./pages/ScreenTables";
 import { Settings } from "./pages/Settings";
 import { Simulator } from "./pages/Simulator";
 import { TableDetail } from "./pages/TableDetail";
@@ -25,6 +26,7 @@ function Shell() {
         <Route path="/alerts" element={<Alerts />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="/providers" element={<Providers />} />
+        <Route path="/screen" element={<ScreenTables />} />
         <Route
           path="*"
           element={

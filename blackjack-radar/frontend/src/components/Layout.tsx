@@ -17,6 +17,7 @@ const NAV: { to: string; label: string; end?: boolean }[] = [
   { to: "/simulator", label: "Simulator" },
   { to: "/paper", label: "Paper" },
   { to: "/alerts", label: "Alerts" },
+  { to: "/screen", label: "Screen tables" },
   { to: "/providers", label: "Providers" },
   { to: "/settings", label: "Settings" },
 ];

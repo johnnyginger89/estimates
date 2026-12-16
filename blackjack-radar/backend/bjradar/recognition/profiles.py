@@ -128,6 +128,11 @@ def _search_dirs(user_dir: Optional[Path]) -> list[tuple[Path, bool]]:
     return dirs
 
 
+def is_profile_name(ref: str) -> bool:
+    """A plain profile name (looked up in the user / built-in profile directories), not a path."""
+    return bool(_NAME_RE.match(str(ref or "").strip())) and str(ref).strip() not in (".", "..")
+
+
 def resolve_profile(ref: str, user_dir: Optional[Path] = None) -> TableProfile:
     """A profile by name (user dir first, then built-in) or by directory path."""
     ref = str(ref or "").strip()

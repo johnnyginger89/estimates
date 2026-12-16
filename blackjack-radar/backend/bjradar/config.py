@@ -129,12 +129,16 @@ class Settings(BaseSettings):
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173", "http://127.0.0.1:4173"]
     )
+    #: extra host names (``Host`` header) accepted by the screen endpoints ``/api/desktop/*`` besides
+    #: ``localhost``, IP addresses and ``host`` - a guard against DNS rebinding (a web page whose own
+    #: domain resolves to 127.0.0.1 would otherwise reach the screen snapshots)
+    allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
     frontend_dist: Optional[Path] = None
     sim_run_workers: int = Field(1, ge=1, le=8)
     max_sim_rounds: int = Field(200_000_000, ge=1)
 
     # ------------------------------------------------------------------ validators
-    @field_validator("providers_enabled", "cors_origins", "replay_files", mode="before")
+    @field_validator("providers_enabled", "cors_origins", "replay_files", "allowed_hosts", mode="before")
     @classmethod
     def _lists(cls, v: Any) -> Any:
         return _split_list(v)

@@ -61,6 +61,8 @@ __all__ = [
     "DesktopUnavailable",
     "DesktopFrameSource",
     "frame_is_blank",
+    "frame_signature",
+    "frames_identical",
     "mss_available",
     "mss_version",
     "region_inside",
@@ -139,6 +141,26 @@ def frame_is_blank(frame: np.ndarray, *, std_max: float = 3.0, dark_mean: float 
     if g.ndim == 3:
         g = g.mean(axis=2)
     return float(g.std()) <= std_max or float(g.mean()) <= dark_mean
+
+
+def frame_signature(frame: np.ndarray, *, step: int = 6) -> np.ndarray:
+    """A cheap fingerprint of a frame (sub-sampled grey levels) to notice a frozen picture."""
+    g = frame[::step, ::step]
+    if g.ndim == 3:
+        g = g.mean(axis=2)
+    return g.astype(np.float32)
+
+
+def frames_identical(a: Optional[np.ndarray], b: Optional[np.ndarray], *, tol: float = 0.05) -> bool:
+    """Whether two signatures show the same picture (mean absolute grey difference <= ``tol``).
+
+    Live dealer video is never pixel-identical from one capture to the next (people move, the encoder
+    adds noise), so (nearly) identical consecutive captures mean the picture is frozen: a stalled
+    stream, a paused / throttled tab, a frozen video element or a stuck capture.
+    """
+    if a is None or b is None or a.shape != b.shape:
+        return False
+    return float(np.abs(a - b).mean()) <= tol
 
 
 class Grabber(Protocol):
@@ -289,14 +311,17 @@ class DesktopFrameSource:
 
     :meth:`frames` yields ``(ts, frame, blank)``. It raises :class:`DesktopCaptureError` when
     ``max_consecutive_failures`` grabs in a row failed, no grab succeeded for ``max_failure_gap_s``,
-    or the region has been blank for ``max_blank_s`` (the caller turns that into a connection loss:
-    cards dealt while nothing usable was captured would otherwise be lost without a signal).
-    Blank frames are still yielded before that (the vision pipeline treats them as a view gap).
+    the region has been blank for ``max_blank_s``, or the picture has been frozen (consecutive
+    captures identical, see :func:`frames_identical`) for ``max_frozen_s`` and at least
+    ``max_frozen_frames`` captures (the caller turns that into a connection loss: cards dealt while
+    nothing usable was captured would otherwise be lost without a signal). Blank and frozen frames are
+    still yielded before that (a blank one is a view gap; a frozen one carries no new information).
     """
 
     def __init__(self, grabber: Grabber, monitor: int, region: Sequence[int], fps: float = 2.0, *,
                  max_consecutive_failures: int = 3, max_failure_gap_s: Optional[float] = None,
-                 max_blank_s: Optional[float] = None, clock: Callable[[], float] = time.time,
+                 max_blank_s: Optional[float] = None, max_frozen_s: Optional[float] = None,
+                 max_frozen_frames: int = 3, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], "asyncio.Future"] = asyncio.sleep) -> None:
         if fps <= 0:
             raise ValueError("fps must be > 0")
@@ -310,9 +335,13 @@ class DesktopFrameSource:
         self.max_consecutive_failures = max(1, int(max_consecutive_failures))
         self.max_failure_gap_s = float(max_failure_gap_s) if max_failure_gap_s is not None else max(2.0, 3.0 / self.fps)
         self.max_blank_s = float(max_blank_s) if max_blank_s is not None else max(3.0, 4.0 / self.fps)
+        #: a live table is never a still picture for this long (stalled stream / paused tab / stuck capture)
+        self.max_frozen_s = float(max_frozen_s) if max_frozen_s is not None else max(5.0, 10.0 / self.fps)
+        self.max_frozen_frames = max(2, int(max_frozen_frames))
         self.clock = clock
         self.sleep = sleep
         self.frames_captured = 0
+        self.frozen_frames = 0
         self.capture_errors = 0
         self.blank_frames = 0
         self.last_frame_ts: Optional[float] = None
@@ -334,6 +363,9 @@ class DesktopFrameSource:
         consecutive = 0
         last_good = time.monotonic()
         blank_since: Optional[float] = None
+        last_sig: Optional[np.ndarray] = None
+        frozen_since: Optional[float] = None
+        frozen_run = 0
         next_t = time.monotonic()
         while max_frames is None or n < max_frames:
             ts = self.clock()
@@ -364,6 +396,20 @@ class DesktopFrameSource:
                             "screen locked, or capture blocked)")
                 else:
                     blank_since = None
+                sig = None if blank else frame_signature(frame)
+                if sig is not None and frames_identical(sig, last_sig):
+                    self.frozen_frames += 1
+                    frozen_run += 1
+                    frozen_since = frozen_since if frozen_since is not None else time.monotonic()
+                    held = time.monotonic() - frozen_since
+                    if frozen_run + 1 >= self.max_frozen_frames and held >= self.max_frozen_s:
+                        raise DesktopCaptureError(
+                            f"region frozen: the picture has not changed for {held:.1f} s ({frozen_run + 1} identical "
+                            "captures; stalled stream, paused or background-throttled tab, or stuck capture)")
+                else:
+                    frozen_since = None
+                    frozen_run = 0
+                last_sig = sig
                 self.frames_captured += 1
                 self.last_frame_ts = ts
                 self.last_error = None

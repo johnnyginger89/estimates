@@ -409,17 +409,21 @@ def test_unreadable_same_value_neighbour_seen_together_is_missed_not_dropped():
 
 
 @pytest.mark.parametrize("s3", [["2c", "2d", "2h", "2s"], ["5c", "5d", "6h", "6c"]])
-def test_tight_fan_of_same_values_is_counted_or_invalidated(s3):
-    # vision#2 residual: same-value cards fanned at 0.30 card widths, default layout (no fan offset).
+@pytest.mark.parametrize("fan,noise,seed", [(0.30, "clean", 1), (0.28, "heavy", 1), (0.28, "heavy", 2)])
+def test_tight_fan_of_same_values_is_counted_or_invalidated(s3, fan, noise, seed):
+    # vision#2 residual: same-value cards fanned at 0.28 - 0.30 card widths, default layout (no fan offset):
+    # counted exactly - or invalidated, never VALID with a wrong count (at 0.30 on a clean image: counted).
     # (The hand must be one blackjack allows: four ten-value cards - a hit after a bust - invalidate.)
     steps = [(TableVisualState(), 3)] + [
         (TableVisualState(dealer=["9h"], seats={3: [HandVisual(s3[:n])]}), 5) for n in range(2, 5)
     ] + [(TableVisualState(), 6)]
-    _, c, evs = run_states(steps, fan_dx=0.30)
+    _, c, evs = run_states(steps, noise=noise, seed=seed, fan_dx=fan)
     truth = ["9"] + [x[0] for x in s3]
     snap = c.snapshot()
-    assert snap.status is CountStatus.VALID
-    assert snap.cards_counted == len(truth) and snap.running_count == hilo_running_count(truth)
+    if noise == "clean":
+        assert snap.status is CountStatus.VALID
+    if snap.status is CountStatus.VALID:
+        assert snap.cards_counted == len(truth) and snap.running_count == hilo_running_count(truth)
 
 
 # ------------------------------------------------------------------ vision#3: burn card reappearing

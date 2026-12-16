@@ -616,7 +616,7 @@ def _learn_fan(f: Feed, rounds: int = 2) -> list[str]:
 def test_gap_in_a_fan_reports_the_card_in_between_missed(gap):
     # P5: a gap of about two fan steps between neighbouring cards of a hand (the table's fan step learned
     # from its hands)
-    # (the step before a hit is learned from 8 hit gaps: four rounds)
+    # (four learning rounds)
     x3, y3 = seat_xy(3)
     f = Feed()
     _learn_fan(f, rounds=4)
@@ -626,7 +626,7 @@ def test_gap_in_a_fan_reports_the_card_in_between_missed(gap):
 
 
 def test_dealer_gap_is_checked_against_the_players_fan_step_until_the_dealer_has_its_own():
-    # ``fan_step_min_samples`` (fallback): one round taught 8 player gaps but only 2 dealer gaps; the
+    # one round taught 8 player gaps but only 2 dealer gaps (the reference is every gap together); the
     # dealer's next hand has a gap of two dealer fan steps (a card never seen): reported missed
     x3, y3 = seat_xy(3)
     f = Feed()
@@ -639,8 +639,8 @@ def test_dealer_gap_is_checked_against_the_players_fan_step_until_the_dealer_has
 
 
 def test_fan_gap_check_waits_for_the_tables_fan_step():
-    # ``fan_step_min_samples``: before enough gaps were measured there is no reference fan step (a hand's
-    # own smaller gap is none: placement varies) - nothing is reported
+    # ``fan_step_min_samples``: before enough gaps were measured (two other gaps) there is no reference fan
+    # step (a hand's own smaller gap is none: placement varies) - nothing is reported
     x3, y3 = seat_xy(3)
     f = Feed()
     _round(f, [det(x3, y3, "2"), det(X5, Y5, "9"), det(DX, DY, "6"), det(x3 + 20, y3, "3"), det(X5 + 36, Y5, "K"),

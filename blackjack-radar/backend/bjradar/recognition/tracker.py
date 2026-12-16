@@ -59,18 +59,28 @@ The tracker is what makes vision safe for counting:
   re-reports the gap, and the first round end (or start) after it invalidates
   again (the core forgets a gap when it confirms a new shoe, possibly only then).
 * **Blackjack structure at the round end.** A one-card player hand, a fan with a
-  gap of about two fan steps (of the table's fan step at that position - first
-  gap or hit gaps: the layout's, or the median of the recent gaps measured there -
-  and at least ``fan_round_ratio`` times another gap of the round, so a dealer
-  fanning wider is no gap), a hole card that must have been turned over but was
-  never read face up, a card displaced without its value (a covered card): the
+  gap of about two fan steps (of the table's fan step: the layout's, or learned
+  from the recent gaps per position - first gap, before the first hit, later hits -
+  and for the dealer / the players apart, see ``fan_gap_ratio``; and at least
+  ``fan_round_ratio`` times another gap of the round, so a dealer fanning wider is
+  no gap), a hole card that must
+  have been turned over but was never read face up, a card displaced without its value
+  or read as another rank of its value further along the fan (a covered card): the
   lost card is reported missed; a hit after a bust (and, rules known, a dealer
   draw after standing) cannot exist: the count is invalidated
   (``structure_checks``, ``rules``).
 * **Nothing is dropped silently.** A card seen face up but never read is reported
   missed - at round end or when its track goes stale; so is a card read confidently
   face up in a single frame or two (``transient_miss``: a burn card, a hole card
-  turned over, a last hit seen only briefly).
+  turned over, a last hit seen only briefly) - unless a card of its rank arrived
+  close by in its own seat / the dealer area right after it (``settle_frames``: the
+  same card caught on its way to its spot, still in the dealer's hand or
+  mid-slide; never a card that lay at rest in its hand's next fan slot).
+* **Same-card moves are checked.** A reported card that the tracker matched at a
+  place a fraction of a card width further along the fan, alone, may be covered by
+  a card of its value (``fan_jump_check``): unless camera jitter, the whole hand
+  moving or the dealer squaring the hand as he put its next card down explains it,
+  the count is invalidated once it stays there (``fan_jump_hold_frames``).
 
 All events carry ``source=EventSource.VISION``.
 """
@@ -142,6 +152,21 @@ class TrackerConfig:
     transient_miss: bool = True
     #: (a single read below it - e.g. 0.67 for a misplaced detection of a covered fan card - is noise)
     transient_min_confidence: float = 0.9
+    #: ... nor is a track seen in at most ``settle_max_hits`` frames that was *followed* by a card of its
+    #: confident rank (exact rank, not value): a track of the table first detected at most ``settle_frames``
+    #: frames after it was last seen (never together with it), within ``settle_max_frac`` card widths - the
+    #: same card caught once on its way to its spot (still in the dealer's hand, mid-slide from the shoe),
+    #: then lying there. Only within its own seat / the dealer area (a card of another seat or hand is
+    #: another card). Not when the follower lies on the fan side of it (to the right, within
+    #: ``settle_fan_slope`` of the horizontal): a card put on it in a fan covers it there (two cards).
+    #: Not when the track itself lay at rest in a hand of its seat - within ``corner_match_frac`` of the
+    #: next fan slot of a reported hand (its last card plus the hand's own last gap, else the learned /
+    #: layout fan step; with no step known: anywhere up to one card width along the fan): a card lying
+    #: there was put there, not caught on its way, and when it vanishes it is covered.
+    settle_frames: int = 2
+    settle_max_frac: float = 3.5
+    settle_fan_slope: float = 1.5
+    settle_max_hits: int = 2
     burn_round_id: str = "shoe-start"
     #: no longer used: reported burn-area cards are kept until :meth:`FrameTracker.forget_burn_cards`
     #: (forgetting them on a dropout re-reported the same burn card when it was detected again)
@@ -247,21 +272,29 @@ class TrackerConfig:
     #: fan-gap check: inside one hand (one hand group) a gap between neighbouring index corners
     #: (measured within one frame: camera jitter moves the whole hand) of ``fan_gap_ratio`` times the
     #: table's fan step (up to ``fan_gap_max_ratio``) means a card in between was never seen: reported
-    #: missed. The fan step is the layout's ``fan_offset_rel`` or else the median of the recent
-    #: neighbouring gaps of the table's hands (dealer and players together - their steps differ by ~10%,
-    #: far less than the ratio - the last ``fan_step_samples``, so a new dealer's wider fan is learned
-    #: within a few rounds), per position: the gap between a hand's first two cards and the gaps before
-    #: its hits separately (dealers often put hits further out), once ``fan_step_min_samples`` of that
-    #: kind were measured (until then that gap is not checked) - never one hand's own gaps (placement
-    #: varies by several px per card: a 3-card hand's smaller gap is no reference). A gap is a lost card
-    #: only if the round itself shows the short step too: another gap of the round at most
-    #: ``1 / fan_round_ratio`` of it (a round whose every gap is about two steps was fanned wider - a new
-    #: dealer - not dealt with a card lost in every hand). 0 disables.
+    #: missed. The fan step is the layout's ``fan_offset_rel``, or else learned from the gaps measured so
+    #: far (never the gap itself, never the hand's own other gaps), kept apart for the dealer's and the
+    #: players' hands and by position: between a hand's first two cards, before its first hit, between
+    #: later hits (dealers often put the first hit further out, or hits closer in). The first-gap step is the median of the last ``fan_step_recent``
+    #: first gaps (else of every recent gap) once there are ``fan_step_min_samples`` (until then no gap
+    #: is checked; 0: never); a hit position's step is the median of its last ``fan_step_recent`` gaps
+    #: (at least ``fan_hit_min_samples``), or the other hands' gaps of that position in this round when
+    #: they agree within ``fan_round_ratio`` and differ from it by that ratio (a new dealer, learned
+    #: within his first round) or none is known yet. A gap two steps wide under
+    #: its position's step - or under an earlier position's step unless its own is ``fan_round_ratio``
+    #: times wider than that - is a lost card; with no step of its own known yet the earlier positions
+    #: decide (a single hit gap twice the pair step - a lost card or a dealer's wide hit - is reported:
+    #: it cannot be told). See :meth:`FrameTracker._fan_steps`. A gap is a lost card only if the round
+    #: itself shows the short step too: another gap of the round at most ``1 / fan_round_ratio`` of it (a
+    #: round whose every gap is about two steps was fanned wider - a new dealer - not dealt with a card
+    #: lost in every hand). 0 disables.
     fan_gap_ratio: float = 1.8
     fan_gap_max_ratio: float = 2.6
-    fan_step_min_samples: int = 8
+    fan_step_min_samples: int = 4
     fan_step_samples: int = 30
     fan_round_ratio: float = 1.5
+    fan_step_recent: int = 8
+    fan_hit_min_samples: int = 2
     #: a reported card with a read value whose detections stay more than ``anchor_move_frac`` card widths
     #: away from its confirmed position for ``displaced_frames`` consecutive frames without reading its value
     #: is probably covered, and the detection is another card (a fan tighter than the detector can
@@ -269,14 +302,29 @@ class TrackerConfig:
     #: reported missed. A face-down card is exempt (turning it over moves it). 0 disables.
     displaced_frames: int = 3
     #: a reported card whose (confirmed) position jumps along the fan direction (to the right) by
-    #: ``fan_jump_min_frac`` to ``corner_match_frac`` card widths (a move the tracker sees as the same
-    #: card), alone (no other card of its hand moving with it; not one of a pair, which may be split),
+    #: ``fan_jump_min_frac`` card widths up to the largest move the tracker still matches as the same card
+    #: (``corner_match_frac``, or the shift at which the boxes still overlap by ``iou_threshold``: ~1/3), alone (no other card of its hand moving with it; not one of a pair, which may be split),
     #: may be a card of the same value put on it in a fan tighter than the match radius (the detector
     #: merges fans of 0.20 - 0.25 card widths): invalidate - unless the jump measured against the
-    #: nearest other cards of the round (camera jitter moves them too) is not such a jump. Smaller
-    #: jumps are a card nudged into place (a fan below 0.18 card widths is not covered).
+    #: nearest other cards of the round (camera jitter moves them too) is not such a jump, or a card of
+    #: its hand seen apart from it (beyond ``distinct_corner_frac``) first appeared in exactly the frame
+    #: the card was first seen at its new place (the dealer squared the hand as he put that card down: a
+    #: card covering it tightly would not be seen apart - and a hand never gets two cards within one
+    #: frame step; a card arriving a frame before or after the move is no such push, the covering card
+    #: and the next card are two dealing steps). Smaller jumps are a card nudged into place (a fan below
+    #: 0.18 card widths is not covered).
     fan_jump_check: bool = True
     fan_jump_min_frac: float = 0.18
+    #: such a jump invalidates once the card has stayed at its new place for ``fan_jump_hold_frames`` frames
+    #: (or when the round ends first); a detection back at the old place before (within
+    #: ``fan_jump_min_frac``) was a misplaced detection of the card, not a cover
+    fan_jump_hold_frames: int = 3
+    #: a track read confidently (``conflict_confidence``) as one rank and later as another rank of the same
+    #: value (no conflict: the count would not change) at least ``fan_jump_min_frac`` card widths further
+    #: along the fan (to the right) is two cards: a card put on it tightly, whose detection continued its
+    #: track while it was covered - at the round end a card of that hand is reported missed (unless the
+    #: first rank is read at its place again: then the other card got a track of its own)
+    rank_jump_check: bool = True
 
 
 @dataclass
@@ -314,10 +362,21 @@ class _Track:
     held_since: Optional[int] = None
     anchor: Optional[Detection] = None  # last detection whose reading agreed with the track (robust position)
     anchor_candidate: Optional[Detection] = None  # a far consistent detection waiting for confirmation
-    jump: Optional[tuple] = None  # (dx, dy, frame, from_frame) of the last confirmed large anchor move
+    anchor_candidate_frame: int = 0  # frame the candidate position was first seen in
+    #: (dx, dy, frame, from_frame, moved_frame) of the last confirmed large anchor move (moved_frame: the
+    #: first frame the card was seen at its new place)
+    jump: Optional[tuple] = None
+    #: (old corner, frame) of a fan jump not explained by camera / hand moves (``fan_jump_hold_frames``)
+    jump_suspect: Optional[tuple] = None
     anchor_frame: int = 0  # frame of the anchor detection
     #: index-corner positions of the last frames the track was detected in (frame -> corner)
     pos_hist: dict = field(default_factory=dict)
+    #: index-corner positions of every frame the track was detected in (frame -> corner; ``settle_frames``)
+    trail: dict = field(default_factory=dict)
+    #: (rank, corner) of the last confident face-up reading, and of the reading before the track was read as
+    #: another rank of the same value further along the fan (``rank_jump_check``)
+    rank_at: Optional[tuple] = None
+    rank_jump: Optional[tuple] = None
     #: consecutive frames (and the longest run) the reported card was detected away from its anchor
     #: without reading its value (``displaced_frames``)
     displaced_run: int = 0
@@ -412,7 +471,9 @@ class FrameTracker:
         self._released: list[_Track] = []  # pending tracks released by a new round (decided when it starts)
         self._partial = 0  # consecutive frames with part of the table out of view
         # neighbouring fan gaps (card widths) measured in the table's hands, per region kind (fan step)
-        self._fan_gaps: dict[int, deque] = {}  # 0: first two cards, 1: before a hit
+        #: measured fan gaps (card widths) by (dealer hand?, position): 0 first two cards, 1 before the
+        #: first hit, 2 later hits
+        self._fan_gaps: dict[tuple[bool, int], deque] = {}
         self._partial_invalidated = False  # the current round was invalidated for a partial view
         self._deal_hidden: set = set()  # regions hidden while the initial deal of the round was open
         self._gone_seen: list = []  # table tracks of this round reported missed when dropped (transient_miss)
@@ -1103,6 +1164,18 @@ class FrameTracker:
         cfg = self.config
         if not cfg.fan_jump_check or self._round_id is None:
             return None
+        for t in self._tracks:
+            if t.jump_suspect is None:
+                continue
+            (ox, oy), since = t.jump_suspect
+            cw = max(1.0, min(t.det.card_size))
+            if t.round_id != self._round_id:
+                t.jump_suspect = None
+            elif t.last_frame == self._frame and math.hypot(t.det.corner[0] - ox, t.det.corner[1] - oy) \
+                    <= cfg.fan_jump_min_frac * cw:
+                t.jump_suspect = None  # seen at its old place again: a misplaced detection, not a cover
+            elif self._frame - since >= cfg.fan_jump_hold_frames:
+                return self._jump_verdict(t)
         jumped = [t for t in self._tracks if t.reported and t.region != "burn" and t.jump is not None
                   and t.jump[2] >= self._frame - 1 and t.round_id == self._round_id]
         for t in jumped:
@@ -1110,7 +1183,10 @@ class FrameTracker:
                 continue
             dx, dy = t.jump[0], t.jump[1]
             cw = max(1.0, min(t.det.card_size))
-            if not cfg.fan_jump_min_frac * cw <= dx <= cfg.corner_match_frac * cw or abs(dy) >= dx:
+            # the largest move the matcher takes as the same card: the index-corner radius, or the shift
+            # along the fan that still overlaps by ``iou_threshold`` (a box shifted by s: (w - s) / (w + s))
+            reach = max(cfg.corner_match_frac, (1.0 - cfg.iou_threshold) / (1.0 + cfg.iou_threshold))
+            if not cfg.fan_jump_min_frac * cw <= dx <= reach * cw or abs(dy) >= dx:
                 continue  # a larger move is a new track (a link), never a silent take-over
             hand = [o for o in self._tracks if o.reported and (o.region, o.seat, o.hand) == (t.region, t.seat, t.hand)]
             if len(hand) == 2 and hand[0].emitted_value == hand[1].emitted_value:
@@ -1120,8 +1196,20 @@ class FrameTracker:
                 continue  # the hand moved as a whole
             if self._jump_is_camera(t, cw):
                 continue
-            return f"vision: a card jumped by {dx:.0f} px along the fan (a card of the same value may cover it)"
+            if any(o is not t and (o.region, o.seat) == (t.region, t.seat) and o.first_frame == t.jump[4]
+                   and math.hypot(o.det.corner[0] - t.det.corner[0], o.det.corner[1] - t.det.corner[1])
+                   > cfg.distinct_corner_frac * cw for o in self._tracks):
+                continue  # the hand got a card (seen apart from it) as it moved: the dealer squared the hand
+            t.jump_suspect = ((t.det.corner[0] - dx, t.det.corner[1] - dy), self._frame)
+            if cfg.fan_jump_hold_frames <= 0:
+                return self._jump_verdict(t)
         return None
+
+    def _jump_verdict(self, t: _Track) -> str:
+        (ox, oy), _ = t.jump_suspect
+        t.jump_suspect = None
+        dx = (t.anchor or t.det).corner[0] - ox
+        return f"vision: a card jumped by {dx:.0f} px along the fan (a card of the same value may cover it)"
 
     def _jump_is_camera(self, t: _Track, cw: float) -> bool:
         """The jump of ``t`` measured against the nearest other cards of the round (its own hand first;
@@ -1130,7 +1218,7 @@ class FrameTracker:
         Without such a reference card (a lone card on the table: in dealing order no second card is put
         on a hand before the other spots got their first card) it cannot be told from jitter: explained."""
         cfg = self.config
-        dx, dy, now, before = t.jump
+        dx, dy, now, before = t.jump[:4]
         refs = [o for o in self._tracks if o is not t and o.reported and o.region != "burn" and o.round_id == t.round_id
                 and now in o.pos_hist and before in o.pos_hist]
         if not refs:
@@ -1402,6 +1490,7 @@ class FrameTracker:
         t.group = a.group
         t.last_frame = self._frame
         t.pos_hist[self._frame] = d.corner
+        t.trail[self._frame] = d.corner
         if len(t.pos_hist) > 8:
             del t.pos_hist[min(t.pos_hist)]
         t.hits += 1
@@ -1421,6 +1510,16 @@ class FrameTracker:
         else:
             o = _Obs("unknown", conf=d.confidence)  # no information: neutral for both streaks
         t.obs.append(o)
+        if cfg.rank_jump_check and o.kind == "rank" and o.conf >= cfg.conflict_confidence:
+            cw = max(1.0, min(d.card_size))
+            if t.rank_jump is not None and o.rank == t.rank_jump[0] and math.hypot(
+                    d.corner[0] - t.rank_jump[1][0], d.corner[1] - t.rank_jump[1][1]) <= cfg.corner_match_frac * cw:
+                t.rank_jump = None  # the first card read at its place again: the other one has a track of its own
+            elif t.rank_at is not None and t.rank_at[0] != o.rank and RANK_TO_INDEX[t.rank_at[0]] == o.value:
+                dx, dy = d.corner[0] - t.rank_at[1][0], d.corner[1] - t.rank_at[1][1]
+                if dx >= cfg.fan_jump_min_frac * cw and abs(dy) < dx:
+                    t.rank_jump = t.rank_at
+            t.rank_at = (o.rank, d.corner)
         if o.kind == "down" and t.emitted_down and t.emitted_value is None:
             t.faceup_unresolved = 0  # seen face down again: it has not been revealed
         elif o.kind != "down" and t.emitted_value is None and self._revealed(t):
@@ -1458,11 +1557,12 @@ class FrameTracker:
             t.anchor, t.anchor_frame = d, self._frame
             t.anchor_candidate = None
         elif near(t.anchor_candidate):
-            t.jump = (d.corner[0] - t.anchor.corner[0], d.corner[1] - t.anchor.corner[1], self._frame, t.anchor_frame)
+            t.jump = (d.corner[0] - t.anchor.corner[0], d.corner[1] - t.anchor.corner[1], self._frame, t.anchor_frame,
+                      t.anchor_candidate_frame)
             t.anchor, t.anchor_frame = d, self._frame
             t.anchor_candidate = None
         else:
-            t.anchor_candidate = d
+            t.anchor_candidate, t.anchor_candidate_frame = d, self._frame
 
     def _turned_up(self, t: _Track) -> bool:
         """Most of the recent observations of the track are face up (revealed card)."""
@@ -1647,6 +1747,7 @@ class FrameTracker:
                 if cand_t is not None:
                     self._tracks.remove(cand_t)
                     matched.pop(cand_t.tid, None)
+                    trk.trail.update(cand_t.trail)
                 else:
                     free[key] = [x for x in free.get(key, []) if x is not cand_a]
                 matched[trk.tid] = cand_a
@@ -1736,12 +1837,88 @@ class FrameTracker:
         last_down = max((i for i, o in enumerate(obs) if o.kind == "down"), default=-1)
         return any(o.kind == "rank" and o.conf >= self.config.transient_min_confidence for o in obs[last_down + 1:])
 
+    def _settled(self, t: _Track) -> bool:
+        """``t`` (seen in at most ``settle_max_hits`` frames) was followed by a card of its confident rank
+        that arrived right after it close by, not on its fan side: the same card, moved onto its spot (see
+        ``settle_frames``). The follower is any track of the table (a new one, or a card of the round that
+        moved there - a split card put down: the split takes over the new track's frames) detected at that
+        place within ``settle_frames`` frames after ``t`` was last seen, never together with ``t`` and never
+        at that place before ``t`` appeared."""
+        cfg = self.config
+        if cfg.settle_frames <= 0 or t.hits > cfg.settle_max_hits or t.region == "burn":
+            return False
+        obs = list(t.obs)
+        last_down = max((i for i, o in enumerate(obs) if o.kind == "down"), default=-1)
+        ranks = {o.rank for o in obs[last_down + 1:] if o.kind == "rank" and o.conf >= cfg.transient_min_confidence}
+        if len(ranks) != 1:
+            return False
+        rank = ranks.pop()
+        d = t.det
+        cw = max(1.0, min(d.card_size))
+        if self._in_fan_slot(t, cw):
+            return False
+        for s in self._tracks:
+            if s is t or (s.region, s.seat) != (t.region, t.seat) or any(t.first_frame <= f <= t.last_frame for f in s.trail):
+                continue
+            reads = Counter(o.rank for o in s.obs if o.kind == "rank" and o.conf >= cfg.vote_min_confidence)
+            if not reads or reads.most_common(1)[0][0] != rank:
+                continue
+            for f in range(t.last_frame + 1, t.last_frame + cfg.settle_frames + 1):
+                c = s.trail.get(f)
+                if c is None:
+                    continue
+                dx, dy = c[0] - d.corner[0], c[1] - d.corner[1]
+                if math.hypot(dx, dy) > cfg.settle_max_frac * cw:
+                    continue
+                if dx > 0 and abs(dy) <= cfg.settle_fan_slope * dx:
+                    continue  # the follower lies on the fan side: a card put on it (it may be covered there)
+                if any(g < t.first_frame and math.hypot(p[0] - c[0], p[1] - c[1]) <= cfg.duplicate_corner_frac * cw
+                       for g, p in s.trail.items()):
+                    continue  # the follower lay there before: another card
+                return True
+        return False
+
+    def _in_fan_slot(self, t: _Track, cw: float) -> bool:
+        """At its last detection ``t`` lay in the next fan slot of a reported hand of its seat / the dealer
+        area - the hand's cards that were there before ``t`` appeared (see ``settle_frames``): put there, not
+        caught on its way."""
+        cfg = self.config
+        f, d = t.last_frame, t.det
+        hands: dict[Optional[int], list[tuple[float, float]]] = {}
+        for o in self._tracks:
+            if o is t or not o.reported or (o.region, o.seat) != (t.region, t.seat) or o.round_id != self._round_id \
+                    or o.first_frame >= t.first_frame:
+                continue  # (the hand as it lay when ``t`` appeared - not a card that arrived since)
+            c = o.trail.get(f) or (o.anchor or o.det).corner
+            hands.setdefault(o.hand, []).append(c)
+        fan = getattr(self.layout, "fan_offset_rel", None)
+        pool = [x for k in (False, True) for x in self._fan_gaps.get((k, 0), ())]
+        learned = float(fan) if fan else (statistics.median(pool) if pool else None)
+        for cs in hands.values():
+            cs.sort()
+            last = cs[-1]
+            if len(cs) >= 2:
+                step = (last[0] - cs[-2][0], last[1] - cs[-2][1])
+            elif learned is not None:
+                step = (learned * cw, 0.0)
+            else:
+                dx, dy = d.corner[0] - last[0], d.corner[1] - last[1]
+                if 0 < dx <= cw and abs(dy) <= cfg.corner_match_frac * cw:
+                    return True
+                continue
+            if math.hypot(d.corner[0] - last[0] - step[0], d.corner[1] - last[1] - step[1]) <= cfg.corner_match_frac * cw:
+                return True
+        return False
+
     def _seen_card(self, t: _Track) -> bool:
         """An unreported track read confidently face up that is no duplicate detection of another track
-        (``transient_miss``): a card that was seen, never dropped silently. (A duplicate of a track of this
-        round already reported missed this way - gone since - is that card: it is not reported twice.)"""
+        (``transient_miss``) and was not followed by itself on its spot (``settle_frames``): a card that was
+        seen, never dropped silently. (A duplicate of a track of this round already reported missed this
+        way - gone since - is that card: it is not reported twice.)"""
         cfg = self.config
         if not cfg.transient_miss or t.emitted_value is not None or t.missed_emitted or not self._confident_up(t):
+            return False
+        if self._settled(t):
             return False
         own = self._confident_value(t, None)
         d = t.anchor if t.anchor is not None else t.det
@@ -1768,7 +1945,8 @@ class FrameTracker:
         tracks = [t for t in tracks if t.pending is None]
         unresolved = [t for t in tracks if t.emitted_value is None and not t.missed_emitted
                       and any(o.kind != "down" for o in t.obs)
-                      and ((t.hits >= cfg.miss_unresolved_min_hits and (not t.emitted_down or self._revealed(t)))
+                      and ((t.hits >= cfg.miss_unresolved_min_hits and (not t.emitted_down or self._revealed(t))
+                            and not self._settled(t))
                            or (cfg.transient_miss and self._confident_up(t)
                                and (t.emitted_down or self._seen_card(t))))]
         unresolved_down = [t for t in tracks if not t.reported and t.hits >= cfg.miss_unresolved_min_hits
@@ -1789,6 +1967,11 @@ class FrameTracker:
         events: list = []
         table_tracks = [t for t in self._tracks if t.region != "burn"]
         pend = [t for t in table_tracks if t.pending is not None]
+        suspects = [t for t in table_tracks if t.jump_suspect is not None and t.round_id == self._round_id]
+        if suspects and self._round_id is not None:
+            events.extend(self._invalidate(ts, self._jump_verdict(suspects[0])))
+        for t in table_tracks:
+            t.jump_suspect = None
         if pend and self._round_id is None:
             # the ended round's cards were seen again and went away: the table was hidden, not cleared
             events.extend(self._invalidate(ts, f"vision: {len(pend)} cards reappeared on the spots of the "
@@ -1837,6 +2020,71 @@ class FrameTracker:
         return events
 
     # ------------------------------------------------------------------ round-end consistency
+    def _fan_steps(self, hand_gaps: list, hi: int, i: int, g: float) -> list[float]:
+        """Reference fan steps (card widths) for gap ``i`` (= ``g``) of hand ``hi`` of the ended round (see
+        ``fan_gap_ratio``): a gap two steps wide under any of them is a lost card.
+
+        Gaps are kept apart by position: 0 (between a hand's first two cards), 1 (before its first hit),
+        2 (between later hits) - dealers often put the first hit further out, or hits closer in. The step
+        of position 0 is the median of the recent first gaps (``fan_step_recent``; else of every recent
+        gap) once there are ``fan_step_min_samples``. The step of a later position is the median of its
+        recent gaps (at least ``fan_hit_min_samples``) - or the other hands' gaps of that position in
+        this round, if they agree within ``fan_round_ratio`` and differ from the recent step by that ratio
+        (a new dealer at the table: learned within his first round) or no recent step is known - never the
+        hand's own other gaps (placement varies by several px per card: a 3-card hand's smaller gap is
+        no reference), never the gap itself; the dealer's hand and the players' hands are learned apart
+        (their steps differ by ~10%) once enough of their own gaps are known. The references are that step and, recursively, those of the
+        positions before it that are not ``fan_round_ratio`` times narrower than it (a step clearly wider
+        than the previous one is a dealer putting hits further out; a similar or narrower one hides
+        nothing). With no step of its own known the previous positions decide (one hand's 0.95 card-width
+        hit gap against 0.5 card-width pairs is a lost card or a wide hit: it cannot be told - reported).
+        """
+        cfg = self.config
+        n = max(1, cfg.fan_step_recent)
+        _, own_gaps, own_cw = hand_gaps[hi]
+
+        dealer = hand_gaps[hi][0][0] == "dealer"
+
+        def recent(ks: tuple, drop: list, need: int) -> list[float]:
+            # the gaps of the dealer's hand / of the players' hands (their steps differ by ~10%), or of
+            # both while there are fewer than ``need``
+            for kinds in ((dealer,), (False, True)):
+                xs = [x for d in kinds for k in ks for x in list(self._fan_gaps.get((d, k), ()))[-n:]]
+                for x in drop:
+                    if x in xs:
+                        xs.remove(x)
+                if len(xs) >= need:
+                    break
+            return xs
+
+        def step(p: int) -> Optional[float]:
+            if p == 0:
+                xs = recent((0,), [g] if i == 0 else [], cfg.fan_step_min_samples)
+                if len(xs) < cfg.fan_step_min_samples:
+                    xs = recent((0, 1, 2), [g], cfg.fan_step_min_samples)
+                return statistics.median(xs) if 0 < cfg.fan_step_min_samples <= len(xs) else None
+            own = [x / own_cw for q, x in enumerate(own_gaps) if min(q, 2) == p]  # (the gap itself included)
+            xs = recent((p,), own, max(1, cfg.fan_hit_min_samples))
+            m = statistics.median(xs) if xs and len(xs) >= max(1, cfg.fan_hit_min_samples) else None
+            same_round = [x / cw for j, (_, gs, cw) in enumerate(hand_gaps) if j != hi
+                          for q, x in enumerate(gs) if min(q, 2) == p]
+            if same_round and max(same_round) < cfg.fan_round_ratio * min(same_round):
+                r = statistics.median(same_round)
+                if m is None or not 1.0 / cfg.fan_round_ratio < r / m < cfg.fan_round_ratio:
+                    return r  # the dealer at the table now places them clearly otherwise: a new dealer
+            return m
+
+        def refs(p: int) -> list[float]:
+            if p < 0:
+                return []
+            m = step(p)
+            before = refs(p - 1)
+            if m is None:
+                return before
+            return [m] + [r for r in before if m < cfg.fan_round_ratio * r]
+
+        return refs(min(i, 2))
+
     def _check_structure(self, ts: float, cards: list[_Track]) -> list:
         """Blackjack-structure and fan-gap checks of the ended round (see ``TrackerConfig.rules`` /
         ``fan_gap_ratio``): a lost card is reported missed, an impossible card invalidates the count."""
@@ -1878,24 +2126,19 @@ class FrameTracker:
                 gaps = [b - a for a, b in zip(xs, xs[1:])]
             cw = max(1.0, min(port[0].det.card_size))
             hand_gaps.append((key, gaps, cw))
-        for _, gaps, cw in hand_gaps:
+        for key, gaps, cw in hand_gaps:
             for i, g in enumerate(gaps):
-                self._fan_gaps.setdefault(min(i, 1), deque(maxlen=max(1, cfg.fan_step_samples))).append(g / cw)
+                self._fan_gaps.setdefault((key[0] == "dealer", min(i, 2)),
+                                          deque(maxlen=max(1, cfg.fan_step_samples))).append(g / cw)
         round_gaps = [g / cw for _, gaps, cw in hand_gaps for g in gaps]
         fan = getattr(self.layout, "fan_offset_rel", None)
-        for key, gaps, cw in hand_gaps:
+        for hi, (key, gaps, cw) in enumerate(hand_gaps):
             if cfg.fan_gap_ratio <= 0:
                 break
             lost = False
             for i, g in enumerate(gaps):
-                pool = self._fan_gaps.get(min(i, 1), ())
-                if fan:
-                    step = float(fan) * cw
-                elif len(pool) >= cfg.fan_step_min_samples:
-                    step = statistics.median(pool) * cw
-                else:
-                    continue  # no reference fan step for this position yet
-                if step < 0.1 * cw or not cfg.fan_gap_ratio * step <= g <= cfg.fan_gap_max_ratio * step:
+                refs = [float(fan)] if fan else self._fan_steps(hand_gaps, hi, i, g / cw)
+                if not any(r >= 0.1 and cfg.fan_gap_ratio * r <= g / cw <= cfg.fan_gap_max_ratio * r for r in refs):
                     continue
                 # the round shows the short step itself (another gap of it): not a round fanned wider
                 others = list(round_gaps)
@@ -1909,6 +2152,10 @@ class FrameTracker:
             for key, hs in hands.items():
                 if any(t.displaced_max >= cfg.displaced_frames for t in hs):
                     missed(key, "a card was detected off its place without its value: a covered card may hide there")
+        # a track read confidently as two ranks of one value, the second further along the fan: two cards
+        for key, hs in hands.items():
+            if any(t.rank_jump is not None for t in hs):
+                missed(key, "a card was read as another rank of its value further along the fan: a covered card")
         if not cfg.structure_checks:
             return events
         rules = cfg.rules

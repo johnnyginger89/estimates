@@ -562,6 +562,8 @@ class TableManager:
                 st.fp_cards.append("?")
             elif ev.rank is not None:
                 st.fp_cards.append(ev.rank)
+            elif ev.value is not None:  # value-only observation (no rank)
+                st.fp_cards.append(f"v{ev.value}")
         elif isinstance(ev, RoundStarted):
             st.fp_round, st.fp_cards = ev.round_id, []
             if ev.players is not None:
@@ -846,6 +848,7 @@ class TableManager:
             "source_lag_s": lag,
             "profile": desc.profile,
             "uncalibrated": desc.uncalibrated,
+            "self_calibration": desc.self_calibration,
         }
         self.rows_computed += 1
         self.row_time_s += time.perf_counter() - t0
@@ -1107,6 +1110,9 @@ class TableManager:
             st.card_log_done = len(tr.card_log)
             for slot in rows:
                 d = slot.to_dict()
+                # the card_events table has no value column: a value-only card is stored with rank NULL
+                # and its count tag (``tag``), which is all the exports / analytics use
+                d.pop("value", None)
                 d["run_id"] = st.run_id
                 d["table_id"] = st.table_id
                 self._pending["cards"].append(d)

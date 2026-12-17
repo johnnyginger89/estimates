@@ -1,0 +1,132 @@
+{
+  "dealer": [
+    0.45,
+    0.24,
+    0.22,
+    0.12
+  ],
+  "seats": {
+    "1": [
+      0.08,
+      0.45,
+      0.12,
+      0.2
+    ],
+    "2": [
+      0.2,
+      0.5056,
+      0.12,
+      0.2
+    ],
+    "3": [
+      0.32,
+      0.5389,
+      0.12,
+      0.2
+    ],
+    "4": [
+      0.44,
+      0.55,
+      0.12,
+      0.2
+    ],
+    "5": [
+      0.56,
+      0.5389,
+      0.12,
+      0.2
+    ],
+    "6": [
+      0.68,
+      0.5056,
+      0.12,
+      0.2
+    ],
+    "7": [
+      0.8,
+      0.45,
+      0.12,
+      0.2
+    ]
+  },
+  "burn": null,
+  "banner": [
+    0.25,
+    0.38,
+    0.5,
+    0.12
+  ],
+  "cut_card": null,
+  "card_height_rel": 0.085,
+  "card_aspect": 1.4,
+  "hand_gap_rel": 0.2,
+  "fan_offset_rel": 0.32,
+  "name": "pragmatic-blackjack-x",
+  "notes": "Generic look-alike of the game's layout used by the SIMULATED renderer (bjradar.recognition.pragmatic_synth). NOT measured on a real Pragmatic Play stream.",
+  "extra": {
+    "digital": {
+      "version": 1,
+      "variant": "x",
+      "dealer_badge": [
+        0.445,
+        0.175,
+        0.11,
+        0.06
+      ],
+      "seat_badges": {
+        "1": [
+          0.08,
+          0.71,
+          0.12,
+          0.06
+        ],
+        "2": [
+          0.2,
+          0.7656,
+          0.12,
+          0.06
+        ],
+        "3": [
+          0.32,
+          0.7989,
+          0.12,
+          0.06
+        ],
+        "4": [
+          0.44,
+          0.81,
+          0.12,
+          0.06
+        ],
+        "5": [
+          0.56,
+          0.7989,
+          0.12,
+          0.06
+        ],
+        "6": [
+          0.68,
+          0.7656,
+          0.12,
+          0.06
+        ],
+        "7": [
+          0.8,
+          0.71,
+          0.12,
+          0.06
+        ]
+      },
+      "dealer_icons": null,
+      "player_icons": null,
+      "player_badges": null,
+      "badge_text": {
+        "soft": "a/b",
+        "blackjack": "BJ",
+        "bust": "number"
+      },
+      "measured": false,
+      "notes": "Generic look-alike of the game's layout used by the SIMULATED renderer (bjradar.recognition.pragmatic_synth). NOT measured on a real Pragmatic Play stream."
+    }
+  }
+}

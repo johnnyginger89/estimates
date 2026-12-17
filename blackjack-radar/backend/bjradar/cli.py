@@ -456,6 +456,18 @@ def cmd_evaluate_recording(a) -> int:
     except ProfileError as exc:
         _err(str(exc))
         return 2
+    from bjradar.recognition.digital_pipeline import (evaluate_digital_recording, format_digital_report,
+                                                       uses_digital_reader)
+
+    if uses_digital_reader(profile):
+        # digital UI profiles (pragmatic-*): reader + per-round self-check; truth = pp_rounds.jsonl if present
+        drep = evaluate_digital_recording(a.dir, profile, joined_at_shoe_start=a.joined_at_shoe_start,
+                                          max_frames=a.max_frames, required=a.self_calibration_hands, progress=_err)
+        if a.json:
+            _print(drep)
+        else:
+            print(format_digital_report(drep))
+        return 0
     truth = load_truth(a.truth) if a.truth else None
     if truth is None and (Path(a.dir) / "truth.jsonl").is_file() and not a.no_truth:
         truth = load_truth(Path(a.dir) / "truth.jsonl")
@@ -474,6 +486,17 @@ def cmd_evaluate_recording(a) -> int:
 def cmd_render_synthetic_recording(a) -> int:
     from bjradar.recognition.recording import render_synthetic_recording
 
+    if a.style in ("pragmatic-x", "pragmatic-one"):
+        from bjradar.recognition.pragmatic_synth import PPRender, render_pp_recording
+
+        variant = a.style.split("-")[1]
+        meta = render_pp_recording(a.out, variant, seed=a.seed, n_rounds=a.rounds,
+                                   render=PPRender(width=a.width, height=a.height, noise=a.noise, seed=a.seed),
+                                   image_format=a.format, overwrite=a.overwrite)
+        _err(f"SIMULATED Pragmatic-style ({variant}) recording written to {a.out} "
+             "(truth.jsonl, pp_rounds.jsonl, pp_frames.jsonl, pp_shoes.json) - not a real stream")
+        _print({k: meta[k] for k in ("frames", "rounds", "frame_size", "source", "profile_hint")})
+        return 0
     meta = render_synthetic_recording(a.out, seed=a.seed, n_rounds=a.rounds,
                                       seats=tuple(int(x) for x in a.seats.split(",")), noise=a.noise,
                                       shoe_change_after=a.shoe_change_after, width=a.width, height=a.height,
@@ -654,6 +677,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--joined-at-shoe-start", action="store_true", help="the recording starts with a fresh shoe")
     s.add_argument("--no-tesseract", action="store_true", help="banner detection without Tesseract")
     s.add_argument("--max-frames", type=int)
+    s.add_argument("--self-calibration-hands", type=int, default=300,
+                   help="digital UI profiles: hands the gate needs before it would unlock (default 300)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_evaluate_recording)
 
@@ -668,6 +693,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--height", type=int, default=900)
     s.add_argument("--format", default="png", choices=["png", "jpg"])
     s.add_argument("--overwrite", action="store_true")
+    s.add_argument("--style", default="synthetic", choices=["synthetic", "pragmatic-x", "pragmatic-one"],
+                   help="pragmatic-x / pragmatic-one: SIMULATED Pragmatic-style look-alike with digital badges / icons "
+                        "(--seats and --shoe-change-after are ignored)")
     s.set_defaults(func=cmd_render_synthetic_recording)
 
     s = sub.add_parser("benchmark-desktop", help="measure the CPU cost of one desktop table (grab + recognition)")

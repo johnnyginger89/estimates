@@ -116,6 +116,10 @@ class Settings(BaseSettings):
     desktop_fake: Optional[Literal["synthetic"]] = None
     #: serve the screen snapshot / preview endpoints to non-loopback clients (default: refused)
     desktop_allow_remote: bool = False
+    #: tables read with a self-calibrating profile (``calibration_mode: earned_per_table``, the
+    #: Pragmatic-style digital UI profiles) unlock advice only after this many consecutive rounds that
+    #: passed every self-check with zero mismatches (per table, per profile)
+    self_calibration_hands: int = Field(300, ge=1, le=100_000)
 
     # ------------------------------------------------------------------ alerts (secrets: env only)
     telegram_bot_token: Optional[SecretStr] = None

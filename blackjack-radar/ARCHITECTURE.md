@@ -12,7 +12,8 @@ blackjack-radar/
     bjradar/betting/       bet sizing (flat / ramp / fractional Kelly), limits, risk of ruin
     bjradar/recognition/   OpenCV card recognition, frame tracker (dedup), shuffle-banner OCR, Playwright frame source
     bjradar/providers/     provider adapters (simulated, replay, structured feed, screen/vision, desktop/vision, disabled real providers)
-    bjradar/profiles/      built-in desktop table profiles (synthetic-demo, pragmatic-UNCALIBRATED)
+    bjradar/profiles/      built-in desktop table profiles (synthetic-demo, pragmatic-blackjack-x, pragmatic-one-blackjack,
+                           legacy pragmatic-UNCALIBRATED)
     bjradar/monitor/       TableManager: asyncio workers, health, reconnection, latency, resource monitoring
     bjradar/storage/       SQLAlchemy async persistence (SQLite default, PostgreSQL via DATABASE_URL)
     bjradar/alerts/        alert rules, dedup, staleness guard, channels (browser WS, desktop, Telegram)
@@ -53,6 +54,16 @@ blackjack-radar/
   `tracker.history` (list of points), `card_history()`, `shoe_history()`, `error_log()`;
   `CountStatus` (`valid|incomplete|invalid|unsupported`). Notice kinds: `new_shoe`, `count_invalidated`,
   `count_restored`, `unsupported_detected`, `recognition_issue`, `cut_card`.
+* **Value-only cards.** `CardObserved.value` (1..10, ace = 1, 10 = any ten-valued rank) carries an observed card
+  VALUE without a rank: `rank=None, value=v` is a face-up card whose value was observed (e.g. derived from an
+  observed change of a total shown by the game's digital UI) but whose rank was not. It is never turned into a rank.
+  `rank` + `value` must agree (else `ValueError`); `face_up` is false only when both are `None` (hidden card).
+  `CardObserved.value_index` = index of the rank, else `value`; `value_only` = no rank but a value.
+  `ShoeTracker` counts by `value_index` (Hi-Lo and every supported system tag by value 1..10;
+  `removed_by_index` / composition is by value, the ten-valued ranks share index 10). `CardSlot.value` holds the
+  slot's value; a later reading of the same slot with a rank of the SAME value refines it (counted once); a
+  different value is a `CONFLICT` (count INVALID). Snapshots / histories label value-only cards `value N`.
+  Persisted `card_events` rows have no value column: a value-only card is stored with `rank` NULL and its `tag`.
 
 ## sim
 
@@ -137,12 +148,77 @@ blackjack-radar/
   view gaps and are never counted. No input, window-management or browser module is
   imported (a test checks the imports).
 * `bjradar.recognition.desktop_fake` — `SyntheticScreen` fake grabber (monitors + `FakeWindow`s of synthetic
-  tables, `lockstep` or `realtime`), `default_fake_screen()`; used by tests and `BJR_DESKTOP_FAKE=synthetic`.
+  tables and `PragmaticStyleWindow`s of SIMULATED Pragmatic-style tables, `lockstep` or `realtime`),
+  `default_fake_screen()` (`describe()` adds a `profile_hint` per window); used by tests and `BJR_DESKTOP_FAKE=synthetic`.
 * `bjradar.recognition.profiles` — table profiles: a directory with `profile.json` (`{name, calibrated, notes,
   recommended_min_width?}`), `layout.json` (`TableLayout`, normalised ROIs), `rules.json` (`TableRules`) and
-  optional `templates.npz` (rank templates). `resolve_profile(ref, user_dir)` looks in `BJR_DESKTOP_PROFILES_DIR`
+  optional `templates.npz` (rank templates); `profile.json` may say `calibration_mode: "earned_per_table"` (then
+  `calibrated` must be false: trust is earned per table at run time, never claimed by the file). `resolve_profile(ref, user_dir)` looks in `BJR_DESKTOP_PROFILES_DIR`
   first, then the built-in `bjradar/profiles/`. `calibrated: false` profiles produce rows flagged `uncalibrated`.
-* `bjradar.recognition.overlay` — draws profile ROIs and detections on a frame (preview, evaluator overlays).
+* `bjradar.recognition.digital_layout.DigitalLayout` — regions of a game's DIGITAL UI over the video (total badges per
+  seat / dealer, card-icon rows), normalised to the marked table region, stored in a profile's `layout.json` under
+  `extra.digital` (`variant` `x` | `one`, `dealer_badge`, `seat_badges{1..7}`, `dealer_icons`, `player_icons`,
+  `player_badges`, `badge_text {soft, blackjack, bust: number|BUST}`, `measured`). `DigitalLayout.from_layout(layout)`
+  (`None` when absent), `regions()`, `regions_px(w, h)`; `TableProfile.digital()`. Invalid -> `ProfileError`.
+* `bjradar.recognition.pragmatic_synth` — SIMULATED Pragmatic-STYLE frames (generic look-alike, never a real stream):
+  rounds dealt by `providers.game.BlackjackGame` (8 decks, S17, 3:2, burn card, cut card 1.0-1.5 decks from the end,
+  basic-strategy players, splits / doubles; ONE: one seat, six card charlie). `generate_pp_session(variant, seed,
+  n_rounds, script=PPScript(...)) -> PPSession(frames, rounds: [RoundTruth], shoes)`, `iter_pp_frames` /
+  `PPFrameStream` (endless), `render_pp_frame(frame, PPRender(width, noise, ...), with_truth=True) -> (img, truth)`,
+  `frame_truth(frame)`, `render_pp_recording(dir, ...)` (frame dir + `truth.jsonl` + `pp_rounds.jsonl` +
+  `pp_frames.jsonl` + `pp_shoes.json`), `pp_layout(variant)` / `pp_rules(variant)` (= the shipped profiles; a test
+  keeps them equal), `badge_label(values)`. Badge text: total of FACE-UP cards; soft `hard/soft` unless 21; `BJ` for
+  a non-split two-card 21; bust = number (`x`) or `BUST` (`one`).
+* **Digital UI reader (stage 2; SIMULATED only, never tested on a real Pragmatic Play stream):**
+  * `bjradar.recognition.digital_reader` — `DigitalReader(layout: DigitalLayout, learned=LearnedTemplates|None)`;
+    `read(frame) -> FrameRead(blank, badges{owner: BadgeRegionRead}, icons{owner: IconRowRead})`. Badges: closed
+    pill shapes inside each badge region (Canny + border flood fill; anything else that touches the region makes it
+    `unreadable`), text binarised against the pill fill, glyphs classified by normalised correlation against font
+    templates (OpenCV Hershey + system TTF fonts) and, once every candidate label has >= 3 samples, templates learnt
+    on this table (both banks must agree when both are confident). A badge is read once with digits + `/` and once
+    with the letters of `BJ` / `BUST`; only texts that `parse_badge` accepts count. Icons (ONE): white rounded
+    cards in the icon rows, grouped by gaps (overlap / hidden icon / cut icon -> `unreadable`), rank from the top
+    half (`A 2..10 J Q K`). `Stabilizer(k)`: a region's reading is accepted after `k` identical frames.
+    `read_banner_word(frame, rect)` reads `SHUFFLING` / `NEW SHOE` by word templates. `LearnedTemplates(path)`
+    stores at most 12 samples per label in an `.npz`.
+  * `bjradar.recognition.digital_events` — `DigitalTableTracker(table_id, layout, rules, TrackerSettings)`;
+    `process(FrameRead, ts) -> [TableEvent]` and a `RoundReport` per round (`reports`, `last_report`).
+    Rules (see the module docstring for the full list):
+    * ONE: each new icon is `CardObserved(rank=...)`; badges are only a cross-check.
+    * X: a badge change gives card VALUES (`CardObserved(value=...)`, never a rank) only if (a) exactly one multiset of
+      1..`max_cards` values explains it AND no longer explanation can exist (the hard total rose by at most
+      `max_cards`, or `BJ`), or (b) the change was seen within `single_card_window_s` (ASSUMPTION, unconfirmed for
+      the real game: two cards never reach one hand that fast) and exactly one single card explains it. Legal play
+      is required (no card after 21, dealer stops on 17 with S17). Everything else (several explanations, a
+      decrease, a total that vanished and came back different after a gap, a split that does not show the pair,
+      an unexpected number of badges, a hand whose history is unknown) -> `CardMissed` (count INVALID), never a
+      guess. A clean split (`a+a` -> two badges `a`, `a`, seen in time) emits `HandSplit`.
+    * Round boundaries: first stable non-empty reading -> `RoundStarted`; every region stably empty -> self-check,
+      `CardMissed` for anything it cannot vouch for, `RoundEnded`.
+    * Self-check (`reconcile`): result `reconciled` | `mismatch` | `unverified` | `empty`. Mismatch = a
+      contradiction between two readings (ONE badge vs icon total while both were current, an icon that changed,
+      a card after 21, a dealer that drew on 17 or stood below 17 with a live player hand). Unverified = a card
+      missed, a badge unreadable for more than `max_transient_unreadable` frames until the round ended, icons
+      hidden at the end without a current badge that vouches for them, a player hand with one card. Mismatch and
+      unverified rounds emit `CardMissed` when the count may be affected (count INVALID).
+  * `bjradar.recognition.self_calibration` — `SelfCalibrationGate(path, required=300, table_key, profile_key,
+    region_size)`; `record(result) -> status changed`; `learning` until `required` consecutive `reconciled` rounds,
+    then `calibrated`; any `mismatch` relocks (streak 0, history kept); `unverified` leaves the streak unchanged,
+    `empty` is ignored; a marked region of another size relocks. JSON state (atomic replace) per table + profile:
+    `state_paths(dir, table, profile)` -> `<table>__<profile>.json` and `.templates.npz` under
+    `<data dir>/self_calibration/`. `to_dict()`: status, required, streak, verified, mismatches, unverified,
+    rounds, accuracy (= verified / (verified + mismatches)), history, `tested_on_real_stream: false`.
+  * `bjradar.recognition.digital_pipeline` — `uses_digital_reader(profile)` (`profile.json` `reader: "digital_ui"`
+    and an `extra.digital` layout); `DigitalPipeline(table_id, profile, state_dir, table_key, required,
+    region_size)`: banner -> `ShuffleEvidence` (ANNOUNCEMENT 0.85 / NEW_SHOE_INDICATOR 0.90), reader, tracker;
+    each report goes to the gate, glyph / icon crops of RECONCILED rounds go to the learnt templates.
+    `evaluate_digital_recording(dir, profile)` / `format_digital_report` (used by `evaluate-recording` for digital
+    profiles): self-check agreement, results, missed reasons, gate, and VALID-and-wrong vs `pp_rounds.jsonl` if
+    present. Settings from `profile.json` `digital_reader {stable_frames, single_card_window_s, max_cards,
+    clear_window_s}`.
+  * The filmed-card pipeline is NOT used as a cross-check on these tables yet (measured on the look-alike: it read
+    too few cards to be useful and made wrong reads); see README "Known issues".
+* `bjradar.recognition.overlay` — draws profile ROIs (and `extra.digital` regions) and detections on a frame (preview, evaluator overlays).
 * `bjradar.recognition.recording` — frame-directory recordings (`meta.json`, `frames.jsonl`, `frames/NNNNNN.png|jpg`):
   `record_screen`, `convert_video` (phone / OBS video -> frame dir), `render_synthetic_recording` (with
   `truth.jsonl`), `evaluate_recording(dir, profile, truth=...)` -> per-round cards, status timeline, events,
@@ -159,7 +235,9 @@ blackjack-radar/
     (dedupe key across casinos), `table_name`, `casino`, `url`, `min_bet`, `max_bet`, `currency`, `players`,
     `seats_total`, `seats_available`, `variant`, `rules: TableRules`, `phase`, `shoe_status`, `is_simulated`,
     `source: EventSource`, `profile: str|None`, `uncalibrated: bool` (desktop tables on an uncalibrated profile:
-    `evaluate_table` adds `UNCALIBRATED_BLOCKER`, the row is grey with wager 0 and the alert engine emits nothing).
+    `evaluate_table` adds `UNCALIBRATED_BLOCKER`, the row is grey with wager 0 and the alert engine emits nothing),
+    `self_calibration: dict|None` (digital-UI tables: the gate's `to_dict()`; `uncalibrated` is true while the
+    gate is `learning`, so learning behaves exactly like an uncalibrated table).
   * `ProviderAdapter` ABC: `key`, `name`, `simulated: bool`, `enabled: bool`, `blocker: str|None`,
     `async discover() -> list[TableDescriptor]`, `async stream(table) -> AsyncIterator[TableEvent | TableDescriptor]`
     (descriptor items are metadata updates), `async close()`.
@@ -170,7 +248,10 @@ blackjack-radar/
   regions of the user's own screen where the user opened the tables; off unless `BJR_DESKTOP_AUTHORIZED=true`
   and listed in `BJR_PROVIDERS_ENABLED`; table list in `BJR_DESKTOP_CONFIG`, default
   `<data dir>/desktop_tables.json` = `{"version": 1, "tables": [{id, name, monitor, region: [x,y,w,h], profile,
-  enabled}]}`; one `VisionPipeline` per table run in a worker thread under `BJR_WORKER_LIMIT`; table ids
+  enabled}]}`; one `VisionPipeline` per table (a `DigitalPipeline` for digital-UI profiles; it yields an updated
+  `TableDescriptor` after every self-checked round of an `earned_per_table` profile, so the row locks / unlocks
+  live; gate state in `<data dir>/self_calibration/`, `BJR_SELF_CALIBRATION_HANDS` default 300; `tables_view()`
+  adds `calibration_mode` and `self_calibration`; `preview()` adds `digital_reading`) run in a worker thread under `BJR_WORKER_LIMIT`; table ids
   `desktop-<id>`, physical key `desktop:<id>`, source `vision`, `is_simulated` only with the fake screen;
   `DesktopAdapter.apply_tables()` adds / removes / restarts only the changed tables via
   `TableManager.remove_table()` / `replace_descriptor()`), `pragmatic`,
@@ -220,7 +301,8 @@ actions included (send `{}`). `/ws` handshakes from foreign origins are closed w
     (screen coordinate = image px x `scale`); 404 unknown monitor, 503 capture failure
   * `GET /api/desktop/tables` -> `{tables: DesktopTableView[], config_path, config_error?}` (config + profile
     status + row state + runtime `{state, frames, blank_frames, frozen_frames, capture_errors, grab_ms, pipeline_ms,
-    cpu_pct_of_core, frame_size, last_error}`)
+    cpu_pct_of_core, frame_size, last_error}`; digital-UI profiles add `calibration_mode` and `self_calibration`
+    (gate `to_dict()`), and `calibrated` is true once the table's gate has unlocked)
   * `PUT /api/desktop/tables {tables: DesktopTableConfig[]}` -> `{tables, warnings, applied: {added, removed,
     restarted, renamed}, config_path}`; 422 `[{loc, msg, type}]` on invalid input (duplicate ids, unknown
     profile or a profile path, region too small or outside its monitor, too many tables, two enabled regions on
@@ -228,7 +310,8 @@ actions included (send `{}`). `/ws` handshakes from foreign origins are closed w
     overlap is a warning); saved atomically and applied without restarting other tables
   * `POST /api/desktop/tables/{id}/preview {monitor?, region?, profile?, name?, max_width?}` -> one fresh capture
     through a throw-away pipeline: `{table_id, name, profile, calibrated, monitor, region, image (ROIs and
-    detections drawn), detections, ...}`; body fields override the saved table (unsaved rectangle)
+    detections drawn), detections, ...}`; body fields override the saved table (unsaved rectangle); digital-UI profiles add
+    `digital_reading` (per region: kind, owner, state, texts / icons, boxes, reason)
 
 `TableRow`:
 ```json
@@ -249,7 +332,8 @@ actions included (send `{}`). `/ws` handshakes from foreign origins are closed w
   "source_lag_s": 0.2,   /* how far the source's own event timestamps trail wall clock; large lag => stale */
   "monitor_state": "…", "recovered": false, "events_per_s": 3.1, "events_total": 812,
   "reconnect_attempts": 0, "last_error": null,
-  "profile": null, "uncalibrated": false   /* desktop tables: profile key; true => grey, no recommendation, no alerts */
+  "profile": null, "uncalibrated": false,   /* desktop tables: profile key; true => grey, no recommendation, no alerts */
+  "self_calibration": null   /* digital-UI desktop tables: SelfCalibrationGate.to_dict() (status learning / calibrated, streak, required, verified, mismatches, accuracy) */
 }
 ```
 

@@ -1,0 +1,26 @@
+{
+  "decks": 8,
+  "dealer_hits_soft17": false,
+  "blackjack_payout": 1.5,
+  "double_on": "any2",
+  "double_after_split": true,
+  "max_split_hands": 2,
+  "resplit_aces": false,
+  "hit_split_aces": false,
+  "surrender": "none",
+  "hole_card": "enhc",
+  "insurance_offered": true,
+  "penetration": null,
+  "shuffle_method": "shoe",
+  "rules_confirmed": false,
+  "variations": [
+    "SOURCE (public): 8 decks, cut card, shoe reshuffle - Pragmatic Play public Blackjack X page (pragmaticplay.com, game page 'Blackjack X'): 'the use of eight decks with cutting-card tracking and shoe reshuffle', 'Eight decks with no reshuffle until cutting cards at the end of each game'.",
+    "SOURCE (public): S17 and blackjack pays 3:2 - Felt text visible in Pragmatic Play's public marketing images of Blackjack X and ONE Blackjack: 'BLACKJACK PAYS 3 TO 2' and 'Dealer must draw to 16 and stand on all 17s'.",
+    "SOURCE (public): side bets 21+3 and Perfect Pairs, Bet Behind, one player may occupy up to 4 seats (same page); side bets are not modelled and not needed for counting.",
+    "UNCONFIRMED: doubling rules (assumed any two cards), double after split (assumed yes), split limit (assumed one split, 2 hands), resplit / hit split aces (assumed no), surrender (assumed none), insurance (assumed offered).",
+    "UNCONFIRMED: hole-card rule. Assumed no hole card (dealer's second card dealt after the players): in the public Blackjack X marketing image the dealer shows a single card while players decide. Not checked on a real stream.",
+    "UNCONFIRMED: penetration (where the cut card is placed). The synthetic test bed uses 1.0-1.5 decks from the end; the real placement is unknown.",
+    "Read the game's own rules / help panel and confirm every rule before setting rules_confirmed."
+  ],
+  "unsupported_variations": []
+}

@@ -13,7 +13,8 @@ from .layout import TableLayout
 __all__ = ["draw_overlay", "encode_image", "data_url", "detections_json", "downscale"]
 
 _REGION_COLORS = {"dealer": (255, 200, 0), "seat": (0, 200, 255), "burn": (200, 0, 255), "banner": (0, 255, 120),
-                  "cut_card": (0, 160, 255)}
+                  "cut_card": (0, 160, 255), "badge": (255, 80, 255), "icons": (80, 255, 255),
+                  "player_badges": (255, 80, 255)}
 
 
 def downscale(img: np.ndarray, max_width: int) -> tuple[np.ndarray, float]:
@@ -38,10 +39,19 @@ def draw_overlay(frame: np.ndarray, layout: Optional[TableLayout], detections: I
             r = getattr(layout, kind)
             if r is not None:
                 regs.append((kind, kind, r))
+        try:
+            from .digital_layout import DigitalLayout
+
+            dig = DigitalLayout.from_layout(layout)
+        except ValueError:
+            dig = None
+        if dig is not None:  # digital UI regions (total badges / card icons)
+            for kind, owner, r in dig.regions():
+                regs.append((kind, f"{'B' if kind != 'icons' else 'I'}{owner if owner != 'dealer' else 'D'}", r))
         for kind, label, r in regs:
-            x, y, w, h = r.to_px(W, H)
+            x, y, x1, y1 = r.to_px(W, H)  # Rect.to_px gives corner bounds (x0, y0, x1, y1)
             c = _REGION_COLORS.get(kind, (255, 255, 255))
-            cv2.rectangle(img, (x, y), (x + w, y + h), c, thick)
+            cv2.rectangle(img, (x, y), (x1, y1), c, thick)
             cv2.putText(img, label, (x + 3, y + int(14 * font / 0.45)), cv2.FONT_HERSHEY_SIMPLEX, font, c, thick, cv2.LINE_AA)
     for d in detections:
         x, y, w, h = (int(round(v)) for v in d.bbox)

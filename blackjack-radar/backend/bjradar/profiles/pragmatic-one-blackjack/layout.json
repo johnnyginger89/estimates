@@ -1,0 +1,68 @@
+{
+  "dealer": [
+    0.24,
+    0.26,
+    0.2,
+    0.14
+  ],
+  "seats": {
+    "1": [
+      0.38,
+      0.52,
+      0.24,
+      0.18
+    ]
+  },
+  "burn": null,
+  "banner": [
+    0.25,
+    0.4,
+    0.5,
+    0.12
+  ],
+  "cut_card": null,
+  "card_height_rel": 0.075,
+  "card_aspect": 1.4,
+  "hand_gap_rel": 0.2,
+  "fan_offset_rel": 0.32,
+  "name": "pragmatic-one-blackjack",
+  "notes": "Generic look-alike of the game's layout used by the SIMULATED renderer (bjradar.recognition.pragmatic_synth). NOT measured on a real Pragmatic Play stream.",
+  "extra": {
+    "digital": {
+      "version": 1,
+      "variant": "one",
+      "dealer_badge": [
+        0.47,
+        0.35,
+        0.09,
+        0.05
+      ],
+      "seat_badges": {},
+      "dealer_icons": [
+        0.47,
+        0.27,
+        0.24,
+        0.075
+      ],
+      "player_icons": [
+        0.42,
+        0.8,
+        0.26,
+        0.075
+      ],
+      "player_badges": [
+        0.26,
+        0.8,
+        0.15,
+        0.075
+      ],
+      "badge_text": {
+        "soft": "a/b",
+        "blackjack": "BJ",
+        "bust": "BUST"
+      },
+      "measured": false,
+      "notes": "Generic look-alike of the game's layout used by the SIMULATED renderer (bjradar.recognition.pragmatic_synth). NOT measured on a real Pragmatic Play stream."
+    }
+  }
+}

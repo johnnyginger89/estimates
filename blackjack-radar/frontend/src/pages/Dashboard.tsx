@@ -32,6 +32,7 @@ import {
   RangeBar,
   ReplayBadge,
   SimBadge,
+  SelfCalibrationBadge,
   UncalibratedBadge,
   VisionBadge,
   SortTh,
@@ -247,7 +248,11 @@ function TableRowView({ row, age, onOpen }: { row: EffectiveRow; age: number | n
           {row.is_simulated ? <SimBadge compact /> : null}
           {isReplayRow(row) ? <ReplayBadge /> : null}
           {row.source === "vision" ? <VisionBadge /> : null}
-          {row.uncalibrated ? <UncalibratedBadge /> : null}
+          {row.self_calibration ? (
+            <SelfCalibrationBadge sc={row.self_calibration} />
+          ) : row.uncalibrated ? (
+            <UncalibratedBadge />
+          ) : null}
         </div>
         <div className="text-[10.5px] text-fg-mute font-mono leading-none truncate">
           {row.rules_label}

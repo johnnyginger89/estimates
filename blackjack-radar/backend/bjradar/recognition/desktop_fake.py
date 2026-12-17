@@ -28,7 +28,7 @@ import numpy as np
 from .desktop_source import DesktopCaptureError, MonitorInfo, Region, region_inside
 from .synth import RenderOptions, SyntheticSession, TableVisualState, generate_session, preset, render_table
 
-__all__ = ["FakeWindow", "SyntheticScreen", "default_fake_screen", "session_steps", "TITLE_BAR_PX"]
+__all__ = ["FakeWindow", "PragmaticStyleWindow", "SyntheticScreen", "default_fake_screen", "session_steps", "TITLE_BAR_PX"]
 
 #: height of the fake window title bar (the table content starts below it)
 TITLE_BAR_PX = 28
@@ -111,6 +111,31 @@ class FakeWindow:
         state = self._state_at(idx)
         opts: RenderOptions = preset(self.noise, seed=self.seed, width=int(self.width), height=int(self.height))
         img = render_table(state, opts, frame_index=idx)
+        self._cache = (idx, img)
+        return img
+
+
+@dataclass
+class PragmaticStyleWindow(FakeWindow):
+    """A fake window showing a SIMULATED Pragmatic-STYLE table (:mod:`~bjradar.recognition.pragmatic_synth`).
+
+    ``variant`` ``"x"`` (seat total badges) or ``"one"`` (digital card icons). Endless: new shoe after
+    new shoe. Not a real Pragmatic Play stream - a generic look-alike in layout terms only.
+    """
+
+    variant: str = "x"
+    _stream: Optional[object] = field(default=None, repr=False)
+
+    def render(self, idx: int) -> np.ndarray:
+        if self._cache is not None and self._cache[0] == idx:
+            return self._cache[1]
+        from .pragmatic_synth import PPFrameStream, PPRender, render_pp_frame
+
+        if self._stream is None:
+            self._stream = PPFrameStream(self.variant, self.seed)
+        noise = self.noise if self.noise in ("clean", "medium", "heavy") else "medium"
+        img = render_pp_frame(self._stream.get(idx), PPRender(width=int(self.width), height=int(self.height),
+                                                              noise=noise, seed=self.seed))
         self._cache = (idx, img)
         return img
 
@@ -223,16 +248,23 @@ class SyntheticScreen:
     # ------------------------------------------------------------------ helpers
     def describe(self) -> list[dict]:
         """Where the fake table windows are (for the UI / tests; marked FAKE)."""
-        return [{"name": w.name, "monitor": w.monitor, "region": list(w.content_region), "fake": True}
+        return [{"name": w.name, "monitor": w.monitor, "region": list(w.content_region), "fake": True,
+                 "profile_hint": ("pragmatic-blackjack-x" if w.variant == "x" else "pragmatic-one-blackjack")
+                 if isinstance(w, PragmaticStyleWindow) else "synthetic-demo"}
                 for w in self.windows]
 
 
 def default_fake_screen(*, anim_fps: float = 2.0, seed: int = 7) -> SyntheticScreen:
-    """The ``BJR_DESKTOP_FAKE=synthetic`` scene: two fake monitors, four synthetic table windows."""
+    """The ``BJR_DESKTOP_FAKE=synthetic`` scene: two fake monitors, four synthetic table windows and two
+    SIMULATED Pragmatic-style windows (profiles ``pragmatic-blackjack-x`` / ``pragmatic-one-blackjack``)."""
     wins = [
         FakeWindow("FAKE table A", 1, 40, 40, 1200, 675, seed=seed + 1),
         FakeWindow("FAKE table B", 1, 1300, 40, 1200, 675, seed=seed + 2),
         FakeWindow("FAKE table C", 1, 40, 760, 1200, 675, seed=seed + 3),
         FakeWindow("FAKE table D", 2, 100, 100, 1280, 720, seed=seed + 4),
+        PragmaticStyleWindow("FAKE Pragmatic-style X (SIMULATED)", 1, 1300, 760, 1200, 675, seed=seed + 5,
+                             noise="medium", variant="x"),
+        PragmaticStyleWindow("FAKE Pragmatic-style ONE (SIMULATED)", 1, 40, 1480, 1200, 675, seed=seed + 6,
+                             noise="medium", variant="one"),
     ]
-    return SyntheticScreen({1: (2560, 1500), 2: (1920, 1080)}, wins, mode="realtime", anim_fps=anim_fps)
+    return SyntheticScreen({1: (2560, 2200), 2: (1920, 1080)}, wins, mode="realtime", anim_fps=anim_fps)

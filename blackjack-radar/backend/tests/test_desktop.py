@@ -1016,11 +1016,15 @@ def test_desktop_code_has_no_input_or_automation_apis():
     root = Path(__file__).resolve().parents[1] / "bjradar"
     files = [root / "recognition" / "desktop_source.py", root / "recognition" / "desktop_fake.py",
              root / "recognition" / "recording.py", root / "recognition" / "profiles.py",
-             root / "recognition" / "overlay.py", root / "providers" / "desktop.py"]
+             root / "recognition" / "overlay.py", root / "providers" / "desktop.py",
+             root / "recognition" / "pragmatic_synth.py", root / "recognition" / "digital_layout.py",
+             root / "recognition" / "digital_reader.py", root / "recognition" / "digital_events.py",
+             root / "recognition" / "digital_pipeline.py", root / "recognition" / "self_calibration.py"]
     forbidden = {"pyautogui", "pynput", "keyboard", "mouse", "playwright", "selenium", "webbrowser", "subprocess",
                  "ctypes", "win32api", "win32gui", "Quartz", "AppKit", "Xlib", "pywinauto", "requests", "httpx",
                  "urllib", "socket"}
     for f in files:
+        assert f.is_file(), f
         tree = ast.parse(f.read_text())
         for node in ast.walk(tree):
             names = []

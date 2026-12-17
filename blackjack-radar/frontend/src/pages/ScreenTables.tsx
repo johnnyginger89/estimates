@@ -27,6 +27,8 @@ import {
   Notice,
   Panel,
   SimBadge,
+  SelfCalibrationBadge,
+  SelfCalibrationMeter,
   UncalibratedBadge,
   VisionBadge,
   cx,
@@ -479,7 +481,9 @@ function TableEditor({
   onStartStop: (enabled: boolean) => void;
 }) {
   const prof = profiles.find((p) => p.key === t.profile);
-  const uncal = prof ? !prof.calibrated : false;
+  const sc = view?.self_calibration ?? null;
+  // digital-UI profiles earn calibration per table: the gate decides, not the profile file
+  const uncal = sc ? sc.status !== "calibrated" : prof ? !prof.calibrated : false;
   const setRegion = (i: number, v: string) => {
     const n = Math.round(Number(v));
     if (!Number.isFinite(n)) return;
@@ -571,9 +575,16 @@ function TableEditor({
       <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
         {prof ? (
           <>
-            <Chip color={uncal ? COLORS.yellow : COLORS.green} title={prof.notes}>
-              {uncal ? "uncalibrated" : "calibrated"}
-            </Chip>
+            {sc ? (
+              <>
+                <SelfCalibrationBadge sc={sc} />
+                <SelfCalibrationMeter sc={sc} />
+              </>
+            ) : (
+              <Chip color={uncal ? COLORS.yellow : COLORS.green} title={prof.notes}>
+                {uncal ? "uncalibrated" : "calibrated"}
+              </Chip>
+            )}
             {prof.rules_confirmed ? null : <Chip color={COLORS.yellow} title="Rules are not confirmed: no recommendation">rules unconfirmed</Chip>}
             <span className="font-mono text-fg-mute">{prof.rules_label}</span>
             {prof.recommended_min_width && t.region[2] < prof.recommended_min_width ? (
@@ -592,7 +603,9 @@ function TableEditor({
       <RuntimeCells view={view} now={now} />
       {uncal ? (
         <div className="text-[11.5px]" style={{ color: "#fde68a" }}>
-          Uncalibrated: this table runs only so you can check the alignment. It stays grey: no advantage, no recommendation and no alerts.
+          {sc
+            ? `Learning: the table checks itself every hand and unlocks only after ${sc.required} hands in a row pass the self-check (any mismatch starts again). Until then it stays grey: no advantage, no recommendation and no alerts. Not tested on a real Pragmatic Play stream.`
+            : "Uncalibrated: this table runs only so you can check the alignment. It stays grey: no advantage, no recommendation and no alerts."}
         </div>
       ) : null}
       {problems ? (

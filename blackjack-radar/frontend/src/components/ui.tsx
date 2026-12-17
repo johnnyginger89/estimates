@@ -1,6 +1,6 @@
 /** Small presentational building blocks for the terminal UI. */
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type ThHTMLAttributes } from "react";
-import type { Condition, ConnectionState, CountStatus } from "../api/types";
+import type { Condition, ConnectionState, CountStatus, SelfCalibration } from "../api/types";
 import { CONDITION_COLOR, CONDITION_LABEL, COLORS, STATUS_COLOR } from "../lib/theme";
 
 export function cx(...parts: (string | false | null | undefined)[]): string {
@@ -88,6 +88,55 @@ export function UncalibratedBadge() {
     >
       UNCALIBRATED
     </Chip>
+  );
+}
+
+/** Per-table self-calibration of a digital-UI profile: LEARNING n/N (behaves as uncalibrated) or SELF-CALIBRATED. */
+export function SelfCalibrationBadge({ sc, showMismatches = true }: { sc: SelfCalibration; showMismatches?: boolean }) {
+  const cal = sc.status === "calibrated";
+  const acc = sc.accuracy == null ? "n/a" : `${(sc.accuracy * 100).toFixed(1)}%`;
+  const tip =
+    `${cal ? "SELF-CALIBRATED" : "LEARNING"}: ${sc.streak}/${sc.required} consecutive hands verified by the self-check ` +
+    `(${sc.verified} verified, ${sc.mismatches} mismatches, ${sc.unverified} unverified; accuracy ${acc}). ` +
+    (cal
+      ? "Any mismatch relocks the table."
+      : "Until the table proves itself it behaves as uncalibrated: no advantage, no recommendation, no alerts.") +
+    " Not tested on a real Pragmatic Play stream.";
+  return (
+    <span className="inline-flex items-center gap-1" data-testid="self-calibration">
+      <Chip color={cal ? COLORS.green : COLORS.yellow} title={tip}>
+        {cal ? "SELF-CALIBRATED" : `LEARNING ${Math.min(sc.streak, sc.required)}/${sc.required}`}
+      </Chip>
+      {showMismatches ? (
+        <Chip color={sc.mismatches > 0 ? COLORS.red : COLORS.grey} title="Self-check mismatches on this table (each one relocks it)">
+          {sc.mismatches} mismatch{sc.mismatches === 1 ? "" : "es"}
+        </Chip>
+      ) : null}
+    </span>
+  );
+}
+
+/** Accuracy meter of the self-check: verified / (verified + mismatches), plus progress to unlock. */
+export function SelfCalibrationMeter({ sc }: { sc: SelfCalibration }) {
+  const pct = Math.max(0, Math.min(100, (100 * Math.min(sc.streak, sc.required)) / Math.max(1, sc.required)));
+  const acc = sc.accuracy == null ? null : sc.accuracy * 100;
+  return (
+    <span className="inline-flex items-center gap-2 font-mono text-[11px] text-fg-dim" aria-label="Self-calibration progress">
+      <span
+        className="inline-block h-1.5 w-20 rounded-sm overflow-hidden"
+        style={{ background: `${COLORS.grey}33` }}
+        role="meter"
+        aria-valuemin={0}
+        aria-valuemax={sc.required}
+        aria-valuenow={Math.min(sc.streak, sc.required)}
+        aria-label="Hands verified in a row"
+      >
+        <span className="block h-full" style={{ width: `${pct}%`, background: sc.status === "calibrated" ? COLORS.green : COLORS.yellow }} />
+      </span>
+      <span>
+        verified {sc.verified} · mismatches {sc.mismatches} · accuracy {acc == null ? "n/a" : `${acc.toFixed(1)}%`}
+      </span>
+    </span>
   );
 }
 

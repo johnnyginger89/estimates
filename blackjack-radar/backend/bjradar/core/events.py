@@ -17,7 +17,7 @@ from typing import Annotated, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, TypeAdapter
 
-from .cards import normalize_rank
+from .cards import RANK_TO_INDEX, normalize_rank
 
 
 class EventSource(str, Enum):
@@ -105,6 +105,12 @@ class CardObserved(_EventBase):
     ``rank`` is ``None`` when the card is known to be on the table but face
     down (hole card before reveal, face-down burn card). A face-up card that
     could not be recognised must be sent as :class:`CardMissed` instead.
+
+    VALUE-ONLY observation: ``rank=None`` with ``value`` set (1..10, ace = 1, 10 = "one of the
+    ten-valued ranks T/J/Q/K") is a face-up card whose blackjack VALUE was observed but whose rank
+    was not (e.g. derived from the change of a hand total shown by the game's digital UI). Its value
+    is everything Hi-Lo and the shoe composition by value need; it is never turned into a rank.
+    ``value`` together with ``rank`` must agree with the rank's value.
     """
 
     type: Literal["card_observed"] = "card_observed"
@@ -116,12 +122,27 @@ class CardObserved(_EventBase):
     face_up: bool = True
     confidence: float = Field(1.0, ge=0.0, le=1.0)
     role: CardRole = CardRole.INITIAL
+    #: observed blackjack value 1..10 (ace = 1, 10 = any ten-valued rank) - see the class docstring
+    value: Optional[int] = Field(None, ge=1, le=10)
 
     def model_post_init(self, __context) -> None:  # noqa: D401
         if self.rank is not None:
             self.rank = normalize_rank(self.rank)
-        if self.rank is None:
+            if self.value is not None and RANK_TO_INDEX[self.rank] != self.value:
+                raise ValueError(f"value {self.value} does not match rank {self.rank}")
+        if self.rank is None and self.value is None:
             self.face_up = False
+
+    @property
+    def value_index(self) -> Optional[int]:
+        """Observed value index 1..10 (from the rank, or the value-only observation); ``None`` = face down."""
+        if self.rank is not None:
+            return RANK_TO_INDEX[self.rank]
+        return self.value
+
+    @property
+    def value_only(self) -> bool:
+        return self.rank is None and self.value is not None
 
 
 class CardMissed(_EventBase):

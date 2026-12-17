@@ -177,6 +177,8 @@ class DesktopAdapter(ProviderAdapter):
         max_blank_s: Optional[float] = None,
         max_frozen_s: Optional[float] = None,
         max_frozen_frames: int = 3,
+        state_dir: Optional[Path] = None,
+        self_calibration_hands: int = 300,
     ) -> None:
         super().__init__()
         from bjradar.recognition.desktop_source import mss_available
@@ -195,6 +197,9 @@ class DesktopAdapter(ProviderAdapter):
         self.max_blank_s = max_blank_s
         self.max_frozen_s = max_frozen_s
         self.max_frozen_frames = max_frozen_frames
+        #: per-table self-calibration state + learnt templates of self-calibrating profiles
+        self.state_dir = Path(state_dir) if state_dir is not None else self.config_path.parent / "self_calibration"
+        self.self_calibration_hands = int(self_calibration_hands)
         self._grabber = grabber
         self._grabber_error: Optional[str] = None
         self.tables: dict[str, DesktopTableConfig] = {}
@@ -254,14 +259,37 @@ class DesktopAdapter(ProviderAdapter):
     def table_id(self, cfg_id: str) -> str:
         return f"{TABLE_ID_PREFIX}{cfg_id}"
 
-    def _descriptor(self, cfg: DesktopTableConfig, profile) -> TableDescriptor:
+    def _gate(self, cfg: DesktopTableConfig, profile):
+        """The table's self-calibration gate (``None`` unless the profile earns calibration per table)."""
+        from bjradar.recognition.digital_pipeline import uses_digital_reader
+        from bjradar.recognition.self_calibration import SelfCalibrationGate, state_paths
+
+        if profile.calibration_mode != "earned_per_table" or not uses_digital_reader(profile):
+            return None
+        path, _ = state_paths(self.state_dir, cfg.id, profile.key)
+        return SelfCalibrationGate(path, required=self.self_calibration_hands, table_key=cfg.id, profile_key=profile.key,
+                                   region_size=(cfg.region[2], cfg.region[3]))
+
+    def _descriptor(self, cfg: DesktopTableConfig, profile, gate=None) -> TableDescriptor:
         x, y, w, h = cfg.region
+        if gate is None:
+            gate = self._gate(cfg, profile)
+        calibrated = bool(profile.calibrated) or (gate is not None and gate.calibrated)
+        if gate is not None:
+            state = (f"SELF-CALIBRATED on this table ({gate.streak} consecutive verified rounds)" if gate.calibrated else
+                     f"LEARNING {gate.streak}/{gate.required} consecutive verified rounds")
+        else:
+            state = "calibrated" if profile.calibrated else "UNCALIBRATED"
         notes = [
             f"Read-only screenshots of monitor {cfg.monitor}, region x={x} y={y} w={w} h={h} (you opened this table "
             "yourself; Blackjack Radar never interacts with it).",
-            f"Profile: {profile.name} ({'calibrated' if profile.calibrated else 'UNCALIBRATED'}).",
+            f"Profile: {profile.name} ({state}).",
         ]
-        if not profile.calibrated:
+        if gate is not None:
+            notes.append("Self-calibrating digital UI reader: every round is self-checked; advice unlocks only after "
+                         f"{gate.required} consecutive verified rounds with zero mismatches on THIS table, and any "
+                         "mismatch relocks it. Not tested on a real Pragmatic Play stream.")
+        if not calibrated:
             notes.append("UNCALIBRATED: recognition not validated for this game - no advantage, no recommendation, no alerts.")
         if not profile.rules.rules_confirmed:
             notes.append("Rules not confirmed in the profile's rules.json: no recommendation is made.")
@@ -280,7 +308,8 @@ class DesktopAdapter(ProviderAdapter):
             variant="Screen region",
             notes=notes,
             profile=profile.key,
-            uncalibrated=not profile.calibrated,
+            uncalibrated=not calibrated,
+            self_calibration=gate.to_dict() if gate is not None else None,
         )
 
     def _rt(self, cfg_id: str) -> dict:
@@ -338,8 +367,19 @@ class DesktopAdapter(ProviderAdapter):
             rt["state"], rt["last_error"] = "error", str(exc)
             self.last_error = str(exc)
             raise ProviderConnectionError(str(exc)) from exc
-        pipeline = VisionPipeline(table.table_id, layout=profile.layout, classifier=profile.classifier(),
-                                  rules=profile.rules, use_tesseract=self.use_tesseract)
+        from bjradar.recognition.digital_pipeline import DigitalPipeline, uses_digital_reader
+
+        digital = None
+        if uses_digital_reader(profile):
+            # Pragmatic-style digital UI (total badges / card icons) with per-round self-checks; a
+            # self-calibrating profile earns calibration per table through its gate
+            digital = pipeline = DigitalPipeline(
+                table.table_id, profile, state_dir=self.state_dir, table_key=cfg.id, required=self.self_calibration_hands,
+                region_size=(cfg.region[2], cfg.region[3]))
+            rt["self_calibration"] = digital.calibration()
+        else:
+            pipeline = VisionPipeline(table.table_id, layout=profile.layout, classifier=profile.classifier(),
+                                      rules=profile.rules, use_tesseract=self.use_tesseract)
         src = DesktopFrameSource(grabber, cfg.monitor, cfg.region, self.fps, max_blank_s=self.max_blank_s,
                                  max_frozen_s=self.max_frozen_s, max_frozen_frames=self.max_frozen_frames)
         rt["state"] = "running"
@@ -371,6 +411,14 @@ class DesktopAdapter(ProviderAdapter):
                 self.last_error = None
                 for e in events:
                     yield e
+                if digital is not None and digital.reports and digital.reports[-1] is not rt.get("_last_report"):
+                    # a round was self-checked: refresh the row's calibration state (and unlock / relock advice)
+                    rt["_last_report"] = digital.reports[-1]
+                    rt["self_calibration"] = digital.calibration()
+                    if digital.take_status_change():
+                        log.info("desktop table %s: self-calibration status now %s", cfg.id, digital.gate.status)
+                    if profile.calibration_mode == "earned_per_table":
+                        yield self._descriptor(cfg, profile, gate=digital.gate)
         except DesktopCaptureError as exc:
             counters()
             rt["capture_errors"] += 1
@@ -381,6 +429,11 @@ class DesktopAdapter(ProviderAdapter):
             self.last_error = str(exc)
             raise ProviderConnectionError(str(exc)) from exc
         finally:
+            if digital is not None:
+                try:
+                    digital.close()
+                except Exception:  # pragma: no cover - persistence is best effort
+                    log.warning("could not save the self-calibration state of %s", cfg.id)
             if rt["state"] == "running":
                 rt["state"] = "stopped"
 
@@ -552,10 +605,22 @@ class DesktopAdapter(ProviderAdapter):
             tid = self.table_id(cfg.id)
             st = manager.tables.get(tid) if manager is not None else None
             row = st.last_row if st is not None else None
+            sc = rt.get("self_calibration")
+            if sc is None and prof.get("calibration_mode") == "earned_per_table" and "error" not in prof:
+                try:
+                    g = self._gate(cfg, self.resolve_profile(cfg.profile))
+                    sc = g.to_dict() if g is not None else None
+                except Exception:
+                    sc = None
+            rt.pop("_last_report", None)
+            rt.pop("self_calibration", None)
             out.append({
                 **cfg.model_dump(),
                 "table_id": tid,
-                "calibrated": bool(prof.get("calibrated")) and "error" not in prof,
+                "calibrated": ((bool(prof.get("calibrated")) or (sc is not None and sc.get("status") == "calibrated"))
+                               and "error" not in prof),
+                "calibration_mode": prof.get("calibration_mode", "manual"),
+                "self_calibration": sc,
                 "profile_name": prof.get("name", cfg.profile),
                 "profile_error": prof.get("error"),
                 "rules_confirmed": prof.get("rules_confirmed", False),
@@ -605,6 +670,19 @@ class DesktopAdapter(ProviderAdapter):
                               banners=False)
         pipe.process_frame(frame, ts)
         dets = pipe.last_raw_detections
+        from bjradar.recognition.digital_pipeline import uses_digital_reader
+
+        digital_reading = None
+        if uses_digital_reader(profile):
+            # what the digital UI reader sees in this frame (one frame: no stability, nothing counted)
+            from bjradar.recognition.digital_reader import DigitalReader
+
+            fr = DigitalReader(profile.digital()).read(frame)
+            digital_reading = {"blank": fr.blank, "regions": [
+                {"kind": "badge", "owner": o, "state": r.state, "texts": [p.text for p in r.pills],
+                 "boxes": [list(map(int, p.bbox)) for p in r.pills], "reason": r.reason} for o, r in fr.badges.items()] + [
+                {"kind": "icons", "owner": o, "state": r.state, "texts": [i.rank for i in r.icons],
+                 "boxes": [list(map(int, i.bbox)) for i in r.icons], "reason": r.reason} for o, r in fr.icons.items()]}
         note = f"{cfg.name} | {profile.name}" + ("" if profile.calibrated else " | UNCALIBRATED")
         if self.fake:
             note = "FAKE SCREEN | " + note
@@ -630,6 +708,7 @@ class DesktopAdapter(ProviderAdapter):
             "cards_detected": sum(1 for d in dets if d.face_up and d.rank is not None),
             "grabbed_ts": ts,
             "simulated": self.simulated,
+            "digital_reading": digital_reading,
         }
 
     def snapshot(self, monitor: int, *, max_width: int = 1600, fmt: str = "jpeg") -> dict:

@@ -227,6 +227,28 @@ export interface TableRow {
   profile?: string | null;
   /** additive (desktop watcher): read with an uncalibrated profile -> grey, no recommendation, no alerts */
   uncalibrated?: boolean;
+  /** additive (desktop watcher, digital-UI profiles): per-table self-calibration gate */
+  self_calibration?: SelfCalibration | null;
+}
+
+/** Per table + profile self-calibration gate (bjradar.recognition.self_calibration.SelfCalibrationGate).
+ *  "learning" behaves exactly like an uncalibrated table; nothing was tested on a real Pragmatic Play stream. */
+export interface SelfCalibration {
+  status: "learning" | "calibrated" | string;
+  /** consecutive reconciled hands needed to unlock (BJR_SELF_CALIBRATION_HANDS, default 300) */
+  required: number;
+  /** current run of consecutive reconciled hands (reset by any mismatch) */
+  streak: number;
+  verified: number;
+  mismatches: number;
+  unverified: number;
+  rounds: number;
+  /** verified / (verified + mismatches); null before the first checked hand */
+  accuracy: number | null;
+  calibrated_since: number | null;
+  last_result?: string | null;
+  history?: { ts: number; kind: string; detail: string }[];
+  tested_on_real_stream: false | boolean;
 }
 
 /** One point of ShoeTracker.history */
@@ -840,6 +862,10 @@ export interface DesktopTableView extends DesktopTableConfig {
   condition: Condition | null;
   is_simulated: boolean;
   runtime: DesktopTableRuntime;
+  /** "manual" (profile.json calibrated flag) | "earned_per_table" (self-calibrating digital reader) */
+  calibration_mode?: string;
+  /** digital-UI profiles: the table's self-calibration gate (null for other profiles) */
+  self_calibration?: SelfCalibration | null;
 }
 
 export interface DesktopTablesResponse {

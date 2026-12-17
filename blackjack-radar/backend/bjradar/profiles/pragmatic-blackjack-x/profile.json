@@ -1,0 +1,18 @@
+{
+  "name": "Pragmatic Play Blackjack X style - digital total badges (NOT verified on a real stream)",
+  "calibrated": false,
+  "calibration_mode": "earned_per_table",
+  "calibration_note": "calibrated stays false in this file. Calibration is meant to be EARNED automatically per table by the self-checking digital reader (stage 2): every hand is cross-checked, and only a table that has proven itself unlocks advice. Until then the table is UNCALIBRATED: no advantage, no recommendation, no alerts.",
+  "reader": "digital_ui",
+  "variant": "x",
+  "tested_on_real_stream": false,
+  "notes": "Layout regions (layout.json extra.digital: badge / icon regions as fractions of the marked table region) come from the SIMULATED look-alike renderer bjradar.recognition.pragmatic_synth, NOT from a real Pragmatic Play stream. Nothing here has been tested on a real stream. Mark exactly the game's video/table area (16:9) and check alignment with the preview before trusting anything. Rules are unconfirmed (see rules.json variations for the public sources).",
+  "recommended_min_width": 1200,
+  "digital_reader": {
+    "stable_frames": 3,
+    "single_card_window_s": 1.25,
+    "max_cards": 4,
+    "clear_window_s": 1.25,
+    "note": "single_card_window_s is an UNCONFIRMED assumption: two cards are never delivered to the same hand within this many seconds on the real game. Not measured on a real stream; set it to 0 to disable the rule (more cards are then marked missed instead of counted)."
+  }
+}

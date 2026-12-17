@@ -130,6 +130,8 @@ def build_registry(settings, *, sim_speed: Optional[float] = None, include_dedup
             fake=settings.desktop_fake,
             profiles_dir=settings.resolved_desktop_profiles_dir(),
             max_tables=settings.desktop_max_tables,
+            state_dir=settings.data_dir / "self_calibration",
+            self_calibration_hands=settings.self_calibration_hands,
         )
     )
     reg.register(PragmaticPlayAdapter())

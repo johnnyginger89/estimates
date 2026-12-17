@@ -103,7 +103,7 @@ ISSUE_TEXT = {
 
 
 class SlotState(str, Enum):
-    COUNTED = "counted"  # rank observed and included in the count
+    COUNTED = "counted"  # rank (or value-only observation) included in the count
     UNSEEN = "unseen"  # face-down card removed from the shoe (not a recognition miss)
     MISSED = "missed"  # exposed but not recognised -> invalidates the count
 
@@ -123,6 +123,9 @@ class CardSlot:
     ts: float = 0.0
     flagged: bool = False
     tag: float = 0.0
+    #: value index 1..10 of a counted card (10 = any ten-valued rank). A VALUE-ONLY card (see
+    #: :class:`~bjradar.core.events.CardObserved`) has ``rank=None`` and only this value.
+    value: Optional[int] = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -536,35 +539,37 @@ class ShoeTracker:
             self._begin_round(e.round_id, e.ts, notices)
         key = self._resolve_key(e.round_id, e.seat, e.hand, e.position)
         slot = self.slots.get(key)
+        idx = e.value_index  # None = face down; value-only observations carry no rank
+        label = e.rank or (f"value {idx}" if idx is not None else "?")
 
         if slot is None:
-            if e.rank is None:
+            if idx is None:
                 self._add_slot(key, None, SlotState.UNSEEN, e.confidence, e.role.value, e.ts)
             elif e.confidence < self.config.min_card_confidence:
                 s = self._add_slot(key, None, SlotState.MISSED, e.confidence, e.role.value, e.ts)
-                self._error("missed", f"confidence {e.confidence:.2f} below minimum for card {e.rank}", s.uid, e.round_id)
+                self._error("missed", f"confidence {e.confidence:.2f} below minimum for card {label}", s.uid, e.round_id)
                 notices.append(Notice("recognition_issue", self.table_id, f"low-confidence card treated as missed ({s.uid})"))
             else:
-                self._add_slot(key, e.rank, SlotState.COUNTED, e.confidence, e.role.value, e.ts)
+                self._add_slot(key, e.rank, SlotState.COUNTED, e.confidence, e.role.value, e.ts, value=idx)
             return
 
         # Existing slot ------------------------------------------------------
         if slot.state is SlotState.COUNTED:
-            if e.rank is None:
+            if idx is None:
                 return  # card obscured / turned over: nothing to do
-            if RANK_TO_INDEX[e.rank] == RANK_TO_INDEX[slot.rank]:
+            if idx == slot.value:
                 self.duplicates_suppressed += 1
                 self.total_duplicates += 1
-                if e.rank != slot.rank and e.confidence > slot.confidence:
-                    slot.rank = e.rank  # e.g. 'T' refined to 'K'; same value, no count change
+                if e.rank is not None and e.rank != slot.rank and (slot.rank is None or e.confidence > slot.confidence):
+                    slot.rank = e.rank  # e.g. 'T' refined to 'K', or a value-only 10 now read as 'K'; no count change
                 return
             # Different value for the same physical card
             self.issues.add(Issue.CONFLICT)
-            self._error("conflict", f"slot {slot.uid}: {slot.rank} vs {e.rank}", slot.uid, e.round_id)
+            self._error("conflict", f"slot {slot.uid}: {slot.rank or slot.value} vs {label}", slot.uid, e.round_id)
             notices.append(Notice("recognition_issue", self.table_id, f"conflicting identity for {slot.uid}"))
             return
 
-        if e.rank is None:
+        if idx is None:
             return
         # UNSEEN (face down) or MISSED slot now observed
         if e.confidence < self.config.min_card_confidence:
@@ -572,7 +577,7 @@ class ShoeTracker:
                 self._set_state(slot, SlotState.MISSED)
                 self._error("missed", f"revealed card below minimum confidence ({e.confidence:.2f})", slot.uid, e.round_id)
             return
-        self._count_into_slot(slot, e.rank, e.confidence, e.ts)
+        self._count_into_slot(slot, e.rank, e.confidence, e.ts, value=idx)
 
     def _on_card_missed(self, e: CardMissed, notices: list[Notice]) -> None:
         if self._is_late(e.round_id, e.ts):
@@ -609,9 +614,10 @@ class ShoeTracker:
         # The moved card was already reported under its new hand: both slots are the same
         # physical card. Keep exactly one.
         if existing.state is SlotState.COUNTED and slot.state is SlotState.COUNTED:
-            if RANK_TO_INDEX[existing.rank] != RANK_TO_INDEX[slot.rank]:
+            if existing.value != slot.value:
                 self.issues.add(Issue.CONFLICT)
-                self._error("conflict", f"split card {slot.uid}: {slot.rank} vs {existing.rank}", existing.uid, e.round_id)
+                self._error("conflict", f"split card {slot.uid}: {slot.rank or slot.value} vs {existing.rank or existing.value}",
+                            existing.uid, e.round_id)
             else:
                 self.duplicates_suppressed += 1
                 self.total_duplicates += 1
@@ -649,7 +655,7 @@ class ShoeTracker:
                 self._add_slot(key, rank, SlotState.COUNTED, 1.0, c.get("role", CardRole.INITIAL.value), e.ts)
                 continue
             if slot.state is SlotState.COUNTED:
-                if RANK_TO_INDEX[slot.rank] != RANK_TO_INDEX[rank]:
+                if slot.value != RANK_TO_INDEX[rank]:
                     # authoritative correction of a misread card
                     self._uncount(slot)
                     self._count_into_slot(slot, rank, 1.0, e.ts)
@@ -753,7 +759,8 @@ class ShoeTracker:
         round_id, seat, hand, pos = key
         return f"{self.table_id}:{self.shoe_id}:{round_id}:{seat}:{hand}:{pos}"
 
-    def _add_slot(self, key: tuple, rank: Optional[str], state: SlotState, conf: float, role: str, ts: float) -> CardSlot:
+    def _add_slot(self, key: tuple, rank: Optional[str], state: SlotState, conf: float, role: str, ts: float,
+                  value: Optional[int] = None) -> CardSlot:
         round_id, seat, hand, pos = key
         slot = CardSlot(
             uid=self._uid(key),
@@ -772,8 +779,8 @@ class ShoeTracker:
         self.card_log.append(slot)
         self.n_unseen += 1  # provisional; adjusted by _set_state / _count_into_slot
         if state is SlotState.COUNTED:
-            assert rank is not None
-            self._count_into_slot(slot, rank, conf, ts)
+            assert rank is not None or value is not None
+            self._count_into_slot(slot, rank, conf, ts, value=value)
         elif state is SlotState.MISSED:
             self._set_state(slot, SlotState.MISSED)
         return slot
@@ -800,26 +807,36 @@ class ShoeTracker:
         self._inc_state(state)
         self._sync_missed_issue()
 
-    def _count_into_slot(self, slot: CardSlot, rank: str, conf: float, ts: float) -> None:
+    def _count_into_slot(self, slot: CardSlot, rank: Optional[str], conf: float, ts: float,
+                         value: Optional[int] = None) -> None:
+        """Count a card into ``slot``: by ``rank``, or VALUE-ONLY (``rank=None``, ``value`` 1..10).
+
+        A value-only card adds its value's tag and removes one card of that value index from the
+        composition (index 10 = "one of the ten-valued ranks"); no rank is ever assigned to it."""
+        idx = RANK_TO_INDEX[rank] if rank is not None else value
+        if idx is None or not 1 <= int(idx) <= 10:
+            raise ValueError("a counted card needs a rank or a value 1..10")
+        idx = int(idx)
         self._dec_state(slot.state)
         slot.state = SlotState.COUNTED
         self.n_counted += 1
         slot.rank = rank
+        slot.value = idx
         slot.confidence = conf
         slot.ts = ts or slot.ts
-        idx = RANK_TO_INDEX[rank]
         slot.tag = self.system.tags[idx]
         self.running_count += slot.tag
         self.removed_by_index[idx] += 1
         slot.flagged = conf < self.config.flag_card_confidence
         if slot.flagged:
             self.n_flagged += 1
-            self._error("uncertain", f"card {rank} recognised with confidence {conf:.2f}", slot.uid, slot.round_id)
+            self._error("uncertain", f"card {rank or f'value {idx}'} recognised with confidence {conf:.2f}", slot.uid,
+                        slot.round_id)
         self.recog_error_var += (1.0 - conf) * 2.0 * self._tag_variance()
         self._sync_missed_issue()
 
     def _uncount(self, slot: CardSlot) -> None:
-        idx = RANK_TO_INDEX[slot.rank]
+        idx = slot.value if slot.value is not None else RANK_TO_INDEX[slot.rank]
         self.running_count -= slot.tag
         self.removed_by_index[idx] -= 1
         if slot.flagged:

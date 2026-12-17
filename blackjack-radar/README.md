@@ -16,7 +16,7 @@ Blackjack Radar monitors many blackjack tables at once. For each table it tracks
 | **Pragmatic Play, Evolution, Playtech** | **Disabled.** No authorised data access exists (see [Providers](#providers-and-their-blockers)) |
 | Authorised structured feed (JSON over WebSocket or HTTP) | Implemented and tested against a local test server; no real operator feed has been connected |
 | Screen observation (Playwright, read-only) | Implemented; off unless you explicitly authorise it for a page; tested only on a locally served synthetic page |
-| Desktop watcher (read-only screenshots of regions of your own screen) | Implemented and tested with fake screens of synthetic tables. **No casino profile is calibrated yet**: the Pragmatic Play profile is an `UNCALIBRATED` placeholder that gives no recommendations until it is calibrated on a real recording |
+| Desktop watcher (read-only screenshots of regions of your own screen) | Implemented and tested with fake screens of synthetic tables. **No casino profile is calibrated.** The Pragmatic Play profiles (`pragmatic-blackjack-x`, `pragmatic-one-blackjack`) read the game's digital total badges and card icons, check themselves every hand, and unlock per table only after 300 hands in a row pass the self-check. Until then they give no recommendations. Their regions and the reader come from a SIMULATED look-alike and have **never been tested on a real Pragmatic Play stream**. The legacy `pragmatic-UNCALIBRATED` profile never unlocks |
 
 Out of the box the app runs on **simulated tables**. They are labelled `SIMULATED` everywhere: a banner, a badge on every row, `is_simulated` in the API and `data_mode` in `/api/health`. Replayed recordings are labelled `REPLAY` (`is_replay`, and `data_mode` becomes `mixed`), and they never raise alerts.
 
@@ -164,7 +164,7 @@ This is the route for watching several live tables you play at, for example Prag
 - Blackjack Radar runs on the **same computer** and takes read-only screenshots of the screen rectangles you mark.
 - It never logs in, clicks, types, moves the mouse, opens or navigates pages, automates a browser or works around anti-bot measures. It does not use or invent any casino API, and it never places bets.
 
-> **Status: no casino profile is calibrated yet.** The recognition has only been validated on synthetic tables. The shipped `pragmatic-UNCALIBRATED` profile is a placeholder: its tables run (so you can check the alignment), but they are marked **UNCALIBRATED** and get no advantage, no bet recommendation and no alerts. Calibration needs a real recording from you (see [step 6](#6-make-a-calibration-recording-and-send-it)).
+> **Status: no casino profile is calibrated yet.** The recognition has only been validated on synthetic tables. The Pragmatic profiles `pragmatic-blackjack-x` and `pragmatic-one-blackjack` (see [Pragmatic Play profiles](#pragmatic-play-profiles-digital-badges-and-card-icons)) have not been tested on a real stream. The older `pragmatic-UNCALIBRATED` profile is a placeholder: its tables run (so you can check the alignment), but they are marked **UNCALIBRATED** and get no advantage, no bet recommendation and no alerts. Calibration needs a real recording from you (see [step 6](#6-make-a-calibration-recording-and-send-it)).
 
 ### 1. Install and start
 
@@ -272,6 +272,101 @@ The truth file format is documented in `bjradar/recognition/recording.py`. Each 
 
 To try the evaluator without a recording: `python -m bjradar render-synthetic-recording --out /tmp/syn`, then `python -m bjradar evaluate-recording /tmp/syn --profile synthetic-demo`. Synthetic data is labelled as such.
 
+### Pragmatic Play profiles (digital badges and card icons)
+
+**Nothing in this section has been tested on a real Pragmatic Play stream.** It was built and tested only against a SIMULATED look-alike renderer.
+
+Pragmatic Play's live blackjack draws crisp digital UI over the video. Text and icons drawn by the game are much easier to read reliably than filmed cards:
+- **Blackjack X style** (`pragmatic-blackjack-x`): a rounded total badge under every seat hand and above the dealer's hand. Soft totals look like `7/17`, a natural is `BJ`, and a split seat shows two badges.
+- **ONE Blackjack style** (`pragmatic-one-blackjack`): rows of small digital card icons for the dealer and for "your hand", each with a total.
+
+Each profile's `layout.json` describes these regions under `extra.digital`, as fractions of the table region you mark. They therefore scale with the window size, as long as you mark exactly the game's 16:9 video/table area. The regions come from the look-alike renderer and were **not measured on the real game**.
+
+Both profiles say `calibrated: false` and `calibration_mode: "earned_per_table"`. A table earns trust automatically, by checking its own readings every hand, before it gets any advice (see [Pragmatic tables (self-calibrating, untested on real streams)](#pragmatic-tables-self-calibrating-untested-on-real-streams)). Until then it is UNCALIBRATED: no advantage, no recommendation and no alerts.
+
+Rules (`rules.json`, `rules_confirmed: false`) and their public sources:
+- From Pragmatic Play's public Blackjack X page: 8 decks, a cutting card and a shoe reshuffle.
+- From the felt text in Pragmatic's public marketing images: dealer stands on all 17s, and blackjack pays 3:2.
+- From the public ONE Blackjack page: Six Card Charlie. For ONE Blackjack, 8 decks and the cut-card shoe are not stated publicly, so its shuffle method is `unknown`.
+- Everything else is marked **UNCONFIRMED**: doubling, splitting, surrender, the hole-card rule (assumed: no hole card) and where the cut card is placed.
+
+**How you check it on your own computer** (nothing leaves your machine; no recording has to be sent):
+1. Open a Pragmatic table in your own browser, logged in as usual, and size the window so that the table area is at least 1200 px wide.
+2. On **Screen tables**, mark exactly the game's video/table area. Choose `pragmatic-blackjack-x` (or `pragmatic-one-blackjack`) and click **Preview**.
+3. In the preview, the magenta boxes `BD`, `B1` to `B7` are the badge regions, the cyan boxes `Idealer` / `Iplayer` are the icon rows and `Bplayer` is the player total. Check that every badge or icon row you see falls inside its box at the window size you use. If it does not, these regions do not fit your casino's version of the game: do not use the profile.
+4. Read the game's rules panel and compare it with `rules.json`.
+
+To get SIMULATED test data with full ground truth (per frame: badge texts, totals, boxes and occlusions; per round: every card with its value and Hi-Lo tag), run:
+
+```bash
+python -m bjradar render-synthetic-recording --style pragmatic-x --out /tmp/ppx
+```
+
+Use `--style pragmatic-one` for the ONE look-alike. The development fake screen (below) also shows one window of each style. The look-alike is generic: no logo or artwork from the real game is used.
+
+### Pragmatic tables (self-calibrating, untested on real streams)
+
+**Nothing here has been tested on a real Pragmatic Play stream.** All of it was built and measured on the SIMULATED look-alike renderer. Whether it works on the real game is unknown until you check it on your own computer (steps below). Until a table has proven itself, it gives no advantage, no recommendation and no alerts, exactly like an uncalibrated table.
+
+**What it reads.** Only the game's crisp digital UI, inside the region you marked:
+- **Blackjack X** (`pragmatic-blackjack-x`): the total badge of every seat hand and of the dealer (`9`, `7/17`, `BJ`, `24`).
+- **ONE Blackjack** (`pragmatic-one-blackjack`): the dealer's and "your hand" rows of card icons (`A`, `2`-`10`, `J`, `Q`, `K`), plus the total badges as a cross-check.
+
+Each badge is found as a closed rounded pill. Its glyphs are matched against font templates and, later, against templates learnt on that table. A reading counts only after it is identical for 3 frames in a row. A badge with anything foreign on it (a chat pop-up, a cut-off pill) is unreadable, never guessed.
+
+**How cards are counted (and when the count is invalidated instead).** Hi-Lo needs only each card's value (2-6 = +1, 7-9 = 0, ten-valued and ace = -1):
+- ONE: every new icon is a card with its rank.
+- X: a badge change becomes card VALUES (`CardObserved` with `value`, never a rank) only when it is unambiguous:
+  - exactly one set of cards explains the change, and no longer explanation can exist (e.g. `10` -> `BJ` is one ace);
+  - or the change was seen within 1.25 s, which is taken as one card. This is an **unconfirmed assumption** about the real game: that two cards never reach one hand that fast. Set `single_card_window_s` to `0` in the profile to switch it off.
+- Everything else produces `CardMissed` and the count becomes INVALID, never a guess. That includes:
+  - several possible explanations (e.g. `10` -> `20` seen only after a gap);
+  - a total that went down;
+  - a badge that vanished and came back different;
+  - a split that does not show the pair, or an unexpected number of badges;
+  - a hand whose history is unknown;
+  - a badge still unreadable when the round ends;
+  - a player hand that ended with one card.
+- A clean split (`8+8` -> two `8` badges) is followed as a split.
+- **ONE Blackjack: cards drawn for other players.** Everyone shares one hand. Cards drawn for players who keep hitting after you stood are most likely not shown to you; this is unconfirmed either way. By default a ONE round therefore keeps the count only when nobody could have drawn more than you saw: your hand was a natural, busted, or reached six cards. Otherwise it is invalidated. In practice the ONE count is INVALID most of the time. Set `one_all_cards_visible: true` in the profile only if you verified on the real game that every card drawn appears in your view. On the look-alike, switching it on when it is not true gives VALID-and-wrong counts.
+
+**The self-check, every round.** When the table clears, the round is checked:
+- the card values must explain the totals: in ONE, the final badge must equal the icons' total;
+- no card may follow 21 or a bust;
+- the dealer must stand on 17 and must draw below 17 while a player hand is live (S17).
+
+Each round gets one of these results:
+- **reconciled**: everything agrees;
+- **mismatch**: two readings contradict each other (the count is invalidated and the mismatch recorded);
+- **unverified**: something could not be checked, e.g. a badge was unreadable at the end;
+- **empty**.
+
+Glyphs and icons from fully reconciled rounds are learnt as per-table templates. Learnt templates are only used once every candidate character has 3 samples. When font and learnt templates disagree, the glyph is unreadable.
+
+**The per-table gate.** Each table + profile has its own state in `<data dir>/self_calibration/<table>__<profile>.json`, plus a `.templates.npz` file:
+- It starts as **LEARNING n/300**.
+- After `BJR_SELF_CALIBRATION_HANDS` (default 300) **consecutive reconciled rounds** with no mismatch, it becomes **SELF-CALIBRATED** and the row is treated as calibrated.
+- Any mismatch relocks the table and restarts the streak. The history is kept.
+- Marking a region of another size also relocks.
+- Unverified rounds neither advance nor reset the streak.
+- The state survives restarts.
+- The Screen tables page and the Dashboard row show the status, hands verified, mismatches and an accuracy meter.
+
+Even a self-calibrated table still needs `rules_confirmed` (and for ONE a known shuffle method) before it can show advice. `synthetic-demo` stays calibrated as before.
+
+**Check it on your own computer** (nothing leaves your machine):
+1. Open the table yourself in your browser and mark exactly the game's video/table area on **Screen tables**. Use at least 1200 px width.
+2. Choose `pragmatic-blackjack-x` or `pragmatic-one-blackjack` and click **Preview**. The preview lists what the reader sees in each region (`digital_reading` in the API) and draws the regions.
+3. Start the table and leave it in LEARNING. Watch the mismatch count. If mismatches keep appearing, or LEARNING stays near 0 because most rounds are unverified, the reader does not fit your version of the game: do not trust it.
+4. Record a session and check it offline:
+   ```bash
+   python -m bjradar record-screen --table <id> --minutes 20 --out ~/pp_rec
+   python -m bjradar evaluate-recording ~/pp_rec --profile pragmatic-blackjack-x
+   ```
+   This prints the self-check agreement (reconciled / (reconciled + mismatch)), the rounds by result, why cards were missed, and what the gate would have done. It writes nothing to the data dir. With a simulated recording (`render-synthetic-recording --style pragmatic-x`) it also compares every VALID count with the truth.
+
+@@ADV_TABLE@@
+
 ### Cost per table
 
 Measured on the 4-core cloud VM used for development, with a fake screen of synthetic tables, a busy table (7 seats), medium noise, and `python -m bjradar benchmark-desktop --fake`:
@@ -293,7 +388,7 @@ Your browser decoding several live video streams usually costs more than Blackja
 ### Development: the fake screen
 
 `BJR_DESKTOP_FAKE=synthetic` (with `BJR_DESKTOP_AUTHORIZED=true` and `desktop` enabled) replaces the real screen with a fake one:
-- two fake monitors with four synthetic table windows;
+- two fake monitors with four synthetic table windows, plus two SIMULATED Pragmatic-style windows (Blackjack X look-alike and ONE look-alike; use the profiles `pragmatic-blackjack-x` / `pragmatic-one-blackjack`);
 - every row it produces is labelled SIMULATED;
 - `GET /api/desktop/status` lists where the fake windows are.
 
@@ -358,7 +453,16 @@ What the tests cover:
   - alerts dedupe and re-arm;
   - paper ledger statistics, analytics and CSV export;
   - every API endpoint and the WebSocket.
-- **Dashboard:** frontend unit tests (109) and a live end-to-end run.
+- **Pragmatic digital UI** (`tests/test_digital_reader.py`, SIMULATED look-alike only):
+  - value-only events in the shoe tracker;
+  - badge-text conventions and the ambiguity rules (ambiguous, decreasing, unclear-split and unseen-gap changes invalidate);
+  - exact reading of badges and icons;
+  - exact counts on clean frames for both variants;
+  - never VALID-and-wrong under pop-ups, dropouts, fades, hole cards, mid-shoe joins, degraded UI at 960 px and heavy noise (more seeds and the ONE viewer-autostand case under `-m slow`);
+  - the gate's lock / unlock / relock and persistence;
+  - the desktop wiring (LEARNING until unlocked, persisted across restarts);
+  - `evaluate-recording` for digital profiles.
+- **Dashboard:** frontend unit tests (144) and a live end-to-end run.
 - **Regressions:** each defect found in review has its own test (`tests/test_review_regressions.py`).
 
 ## Measured performance
@@ -403,6 +507,15 @@ Measured on a 4-core cloud VM; numbers vary with hardware.
   - The checks assume hands fan to the right, as on the tested layouts.
   - Rule-dependent checks, such as whether the dealer may stand, need the table rules, and providers do not pass them yet.
   - Real use needs a measured layout and rank templates from your own labelled screenshots.
+- **Pragmatic digital UI reader** (see [its section](#pragmatic-tables-self-calibrating-untested-on-real-streams)):
+  - Never tested on a real stream. Its regions, fonts and timing come from a look-alike.
+  - It relies on unconfirmed assumptions about the real game, each of which turns into invalidated counts (not wrong counts) when it is too strict, and into risk when it is too loose:
+    - two cards never reach one hand within 1.25 s;
+    - fades last fewer than 3 frames;
+    - a new total stays on screen for more than 2 frames;
+    - X shows a total after every card.
+  - ONE Blackjack most likely hides the cards drawn for other players after you stood. Its count is therefore INVALID in most rounds unless you confirm otherwise.
+  - The filmed-card recogniser is not used as a cross-check on these tables. On the look-alike it found too few cards to help (82 of 144 frames with the right number of cards) and made wrong reads (3 wrong against 6 right, one at 0.96 confidence).
 - **Advantage model:**
   - It is linear in true count (clipped at ±10) and does not model the extra advantage of deep counts.
   - Without `calibrate`, it uses an analytic prior fitted to our own simulations.
@@ -426,7 +539,7 @@ blackjack-radar/
     betting/     hypothetical bet sizing
     recognition/ OpenCV card recognition, frame tracker, banner OCR, Playwright source,
                  desktop capture (mss), fake screen, profiles, recordings / evaluator
-    profiles/    desktop table profiles (synthetic-demo, pragmatic-UNCALIBRATED)
+    profiles/    desktop table profiles (synthetic-demo, pragmatic-blackjack-x, pragmatic-one-blackjack, legacy pragmatic-UNCALIBRATED)
     providers/   simulated, vision_sim, replay, structured_feed, screen, desktop, disabled real providers
     monitor/     TableManager (workers, reconnects, staleness, dedupe)
     storage/ alerts/ paper/ analytics/ api/ cli.py

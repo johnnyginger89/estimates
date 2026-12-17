@@ -81,6 +81,9 @@ class TableDescriptor(BaseModel):
     #: advantage, no recommendation and no alerts (``rules unconfirmed`` is not enough: an uncalibrated
     #: profile may misread cards even with known rules)
     uncalibrated: bool = False
+    #: self-calibrating profiles (desktop digital UI reader): the table's gate state
+    #: (``status`` learning | calibrated, ``streak``, ``required``, ``verified``, ``mismatches``, ...)
+    self_calibration: Optional[dict] = None
 
     model_config = {"use_enum_values": False}
 

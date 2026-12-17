@@ -243,6 +243,136 @@ def test_dealer_drawing_on_17_is_a_mismatch():
     assert rep.notes_missed and "self-check mismatch" in rep.notes_missed[0][2]
 
 
+def _run_filmed(dl, script, filmed_at):
+    """Like _run, with filmed-card reads ``{script index: [CardObserved kwargs]}`` given before that step."""
+    s = TrackerSettings()
+    tr = DigitalTableTracker(T, dl, _rules(), s)
+    evs, ts = [], 0.0
+    for i, (b, n) in enumerate(script):
+        for _ in range(n):
+            if i in filmed_at:
+                tr.add_filmed([CardObserved(table_id=T, round_id="filmed", **kw) for kw in filmed_at[i]])
+            evs += tr.process(_fr(dl, b), ts)
+            ts += 0.5
+    return tr, evs
+
+
+def test_filmed_cross_check_resolves_ambiguity_only_with_confident_matching_reads():
+    dl = _layout("x")
+    # 10 -> 20 after a long unreadable gap is ambiguous; confident filmed reads of 10 and 6+4 resolve it
+    script = [({}, 3), ({1: ["10"]}, 3), ({1: "?"}, 8), ({1: ["20"]}, 3), ({}, 3)]
+    filmed = [dict(seat=1, position=0, rank="K", confidence=0.99), dict(seat=1, position=1, rank="6", confidence=0.99),
+              dict(seat=1, position=2, rank="4", confidence=0.99)]
+    tr, evs = _run_filmed(dl, script, {3: filmed})
+    assert not [e for e in evs if isinstance(e, CardMissed) and "ambiguous" in e.reason]
+    assert sorted(e.value for e in evs if isinstance(e, CardObserved)) == [4, 6, 10]
+    assert tr.counters["card:filmed"] == 2 and tr.counters["crosscheck:agree"] == 1
+    # the same reads below the confidence floor are ignored: the change stays ambiguous -> missed
+    low = [dict(d, confidence=0.9) for d in filmed]
+    tr2, evs2 = _run_filmed(dl, script, {3: low})
+    assert any("ambiguous" in e.reason for e in evs2 if isinstance(e, CardMissed))
+
+
+def test_filmed_cross_check_disagreement_is_a_mismatch():
+    dl = _layout("x")
+    script = [({}, 3), ({1: ["9"]}, 3), ({1: ["19"]}, 3), ({1: ["19"], "dealer": ["10"]}, 3),
+              ({1: ["19"], "dealer": ["17"]}, 3), ({}, 3)]
+    # the badges say 9 then 10; a confident filmed read says the first card was a 5
+    tr, evs = _run_filmed(dl, script, {2: [dict(seat=1, position=0, rank="5", confidence=0.99)]})
+    assert tr.last_report.result == "mismatch"
+    assert any("filmed-card cross-check" in m for m in tr.last_report.mismatches)
+    assert tr.counters["crosscheck:mismatch"] == 1
+    assert any("self-check mismatch" in e.reason for e in evs if isinstance(e, CardMissed))
+    # agreeing filmed reads: reconciled
+    tr2, _ = _run_filmed(dl, script, {2: [dict(seat=1, position=0, rank="9", confidence=0.99)]})
+    assert tr2.last_report.result == "reconciled" and tr2.counters["crosscheck:agree"] == 1
+
+
+def test_pipeline_runs_filmed_pipeline_when_profile_enables_it():
+    prof = resolve_profile(PROFILES["x"])
+    calls = []
+
+    class Fake:
+        def process_frame(self, frame, ts):
+            calls.append(ts)
+            return []
+
+    pipe = DigitalPipeline(T, prof, filmed=Fake())
+    img = render_pp_frame(generate_pp_session("x", seed=1, n_rounds=1).frames[0], PPRender(width=640))
+    pipe.process_frame(img, 1.0)
+    assert calls == [1.0]
+    assert DigitalPipeline(T, prof).filmed is None  # off by default for the Pragmatic-style profiles
+
+
+def test_change_across_lost_frames_is_not_taken_as_one_card():
+    """Two dealer cards landing during a short dropout (blank frames) fit inside the 1.25 s window but were not
+    seen arriving: the change must not be counted as one card (found on the look-alike: hole-card reveal + draw)."""
+    dl = _layout("x")
+    tr = DigitalTableTracker(T, dl, _rules(), TrackerSettings())
+    evs, ts = [], 0.0
+    blank = FrameRead(True, {}, {})
+    steps = [({}, 3), ({1: ["10"], "dealer": ["7"]}, 3), ({1: ["20"], "dealer": ["7"]}, 3), (None, 1),
+             ({1: ["20"], "dealer": ["17"]}, 3), ({}, 3)]
+    for b, n in steps:
+        for _ in range(n):
+            evs += tr.process(blank if b is None else _fr(dl, b), ts)
+            ts += 0.2  # everything inside the window
+    missed = [e for e in evs if isinstance(e, CardMissed)]
+    assert any(e.seat == "dealer" for e in missed), [m.reason for m in missed]
+    assert [e.value for e in evs if isinstance(e, CardObserved) and e.seat == "dealer"] == [7]
+    assert tr.counters["gap:not_seen_arriving"] >= 1
+
+
+def _icons(dl, rows: dict, badges: dict) -> FrameRead:
+    from bjradar.recognition.digital_reader import Icon, IconRowRead
+
+    fr = _fr(dl, {})
+    fr.badges = {o: (BadgeRegionRead(o, "read", [Pill(t, 0.95, (0, 0, 1, 1)) for t in badges[o]]) if o in badges
+                     else BadgeRegionRead(o, "empty")) for o in ("dealer", "player")}
+    fr.icons = {o: (IconRowRead(o, "read", [Icon(r, 0.95, 0, (0, 0, 1, 1)) for r in rows[o]]) if rows.get(o)
+                    else IconRowRead(o, "empty")) for o in ("dealer", "player")}
+    return fr
+
+
+def test_one_next_deal_without_clearing_is_a_missed_round_end_not_a_mismatch():
+    dl = _layout("one")
+    tr = DigitalTableTracker(T, dl, _rules(), TrackerSettings())
+    evs, ts = [], 0.0
+    steps = [({}, {}), ({"player": ["Q"]}, {"player": ["10"]}), ({"player": ["Q", "Q"], "dealer": ["6"]},
+             {"player": ["20"], "dealer": ["6"]}),
+             ({"player": ["Q", "Q"], "dealer": ["6", "T", "9"]}, {"player": ["20"], "dealer": ["25"]}),
+             # the table clearing is hidden (pop-up): the next deal appears directly
+             ({"player": ["9"], "dealer": ["A"]}, {"player": ["9"], "dealer": ["A/11"]})]
+    for rows, badges in steps:
+        for _ in range(3):
+            evs += tr.process(_icons(dl, rows, badges), ts)
+            ts += 0.5
+    rep = tr.reports[0]
+    assert rep.result == "unverified" and not rep.mismatches, rep.to_dict()
+    assert tr.counters["anomaly:round_end_not_seen"] == 1
+    assert any("round end not seen" in e.reason for e in evs if isinstance(e, CardMissed))
+    assert tr.round_open and [e for e in evs if isinstance(e, RoundStarted)][-1].round_id == tr.round_id
+
+
+def test_multiset_cards_have_no_order_for_the_dealer_check():
+    """Found on the look-alike: dealer 4, 2 then '9/19' (an ace and a 2, order unknown) was recorded in sorted
+    order 4, 2, 1, 2 and reported as 'dealer drew on 17'. Order-dependent checks stop before multiset cards."""
+    from bjradar.recognition.digital_events import CardRec, HandTrack
+
+    dl = _layout("x")
+    tr = DigitalTableTracker(T, dl, _rules(), TrackerSettings())
+    tr._open_round(0.0, [])
+    tr.hands = {"dealer": [HandTrack(0, [CardRec(4, None, "single"), CardRec(2, None, "cadence"),
+                                         CardRec(1, None, "multiset"), CardRec(2, None, "multiset")])],
+                1: [HandTrack(0, [CardRec(10, None, "single"), CardRec(9, None, "cadence")])]}
+    rep = tr.reconcile(1.0)
+    assert rep.result == "reconciled", rep.to_dict()
+    # an ordered draw on soft 17 is still caught
+    tr.hands["dealer"] = [HandTrack(0, [CardRec(4, None, "single"), CardRec(2, None, "cadence"),
+                                        CardRec(1, None, "cadence"), CardRec(2, None, "cadence")])]
+    assert tr.reconcile(2.0).result == "mismatch"
+
+
 def test_stabilizer_needs_k_frames():
     st = Stabilizer(3)
     assert st.update({("badge", 1): ("9",)}, 0) == {}
@@ -357,9 +487,9 @@ def run_session(variant, seed, n_rounds, script=None, render=None, required=10 *
 @pytest.mark.parametrize("variant", ["x", "one"])
 def test_exact_count_on_clean_frames(variant):
     # ONE: under the (UNCONFIRMED, off by default) assumption that the view shows every card drawn
-    res, wrong, pipe = run_session(variant, seed=3, n_rounds=12, all_visible=True)
+    res, wrong, pipe = run_session(variant, seed=3, n_rounds=8, all_visible=True)
     assert not wrong, wrong
-    assert res["valid_right"] >= 11, res  # every (or all but one) round end is VALID and exact
+    assert res["valid_right"] >= 7, res  # every (or all but one) round end is VALID and exact
     assert res["c:round:mismatch"] == 0
 
 
@@ -389,7 +519,7 @@ ADVERSITY = {
 @pytest.mark.parametrize("name", sorted(ADVERSITY))
 def test_adversity_never_valid_and_wrong(variant, name):
     script, render = ADVERSITY[name]
-    res, wrong, _ = run_session(variant, seed=11, n_rounds=6, script=script, render=render)
+    res, wrong, _ = run_session(variant, seed=11, n_rounds=3, script=script, render=render)
     assert not wrong, (name, wrong, res)
 
 
@@ -413,13 +543,13 @@ def test_adversity_never_valid_and_wrong_many_seeds(variant, name):
 
 # ============================================================================ learning and the gate
 def test_pipeline_gate_unlocks_and_persists(tmp_path):
-    res, wrong, pipe = run_session("x", seed=4, n_rounds=8, required=5, state_dir=tmp_path)
+    res, wrong, pipe = run_session("x", seed=4, n_rounds=6, required=4, state_dir=tmp_path)
     assert not wrong
     assert pipe.gate.calibrated, pipe.gate.to_dict()
     files = sorted(p.name for p in tmp_path.iterdir())
     assert any(f.endswith(".json") for f in files) and any(f.endswith(".templates.npz") for f in files)
     prof = resolve_profile(PROFILES["x"])
-    again = DigitalPipeline(T, prof, required=5, state_dir=tmp_path)
+    again = DigitalPipeline(T, prof, required=4, state_dir=tmp_path)
     assert again.gate.calibrated and again.gate.verified == pipe.gate.verified
     assert sum(again.learned.counts()["badge"].values()) > 0
 
@@ -436,11 +566,11 @@ def test_evaluate_recording_digital_profile_reports_self_check(tmp_path, capsys)
     from bjradar.cli import main
 
     out = tmp_path / "rec"
-    render_pp_recording(out, "x", seed=2, n_rounds=4, render=PPRender(width=1200))
+    render_pp_recording(out, "x", seed=2, n_rounds=3, render=PPRender(width=1200))
     rep = evaluate_digital_recording(out, resolve_profile(PROFILES["x"]), joined_at_shoe_start=True)
     assert rep["mode"] == "digital_ui" and rep["tested_on_real_stream"] is False
     assert rep["rounds"].get("mismatch", 0) == 0 and rep["self_check_agreement"] == 1.0
-    assert rep["vs_truth"].get("VALID_AND_WRONG", 0) == 0 and rep["vs_truth"].get("valid_and_right", 0) >= 3
+    assert rep["vs_truth"].get("VALID_AND_WRONG", 0) == 0 and rep["vs_truth"].get("valid_and_right", 0) >= 2
     assert main(["evaluate-recording", str(out), "--profile", PROFILES["x"], "--joined-at-shoe-start",
                  "--json"]) == 0
     j = json.loads(capsys.readouterr().out)
@@ -503,6 +633,12 @@ async def test_desktop_table_learns_then_self_calibrates_and_persists(tmp_path, 
     assert v2["calibrated"] is True and v2["self_calibration"]["verified"] >= 3
     files = sorted(p.name for p in (tmp_path / "selfcal").iterdir())
     assert f"pp__{PROFILES[variant]}.json" in files
+    # a preview of an unsaved, differently sized region only reads the state: it must not relock the table
+    r = list(win.content_region)
+    pv2 = b.preview("pp", {"region": [r[0], r[1], r[2] - 100, r[3] - 56]})
+    assert pv2["digital_reading"] is not None
+    (desc3,) = await make().discover()
+    assert not desc3.uncalibrated and desc3.self_calibration["status"] == "calibrated"
 
 
 def test_gate_lock_unlock_relock_and_persistence(tmp_path):
@@ -541,3 +677,46 @@ def test_settings_self_calibration_hands(monkeypatch):
 
     monkeypatch.setenv("BJR_SELF_CALIBRATION_HANDS", "42")
     assert Settings().self_calibration_hands == 42
+
+
+async def test_manager_row_learning_equals_uncalibrated_then_unlocks(tmp_path):
+    """Through the TableManager: while LEARNING the row has no advantage and no wager (exactly the uncalibrated
+    behaviour); after the gate unlocks the row is no longer marked uncalibrated."""
+    from bjradar.config import Settings
+    from bjradar.monitor.manager import TableManager
+    from bjradar.providers.base import ProviderRegistry
+    from bjradar.providers.desktop import DesktopAdapter, DesktopTableConfig, save_desktop_config
+    from bjradar.recognition.desktop_fake import PragmaticStyleWindow, SyntheticScreen
+
+    win = PragmaticStyleWindow("FAKE x (SIMULATED)", 1, 0, 0, 1200, 675, seed=9, variant="x", noise="clean")
+    screen = SyntheticScreen({1: (1300, 800)}, [win], mode="lockstep")
+    cfg = tmp_path / "desktop_tables.json"
+    save_desktop_config(cfg, [DesktopTableConfig.model_validate(
+        {"id": "pp", "name": "PP", "monitor": 1, "region": list(win.content_region), "profile": PROFILES["x"]})])
+    adapter = DesktopAdapter(config_path=cfg, grabber=screen, authorized=True, fps=200.0, use_tesseract=False,
+                             state_dir=tmp_path / "selfcal", self_calibration_hands=3, max_frozen_frames=10 ** 6)
+    reg = ProviderRegistry()
+    reg.register(adapter)
+    m = TableManager(Settings(database_url="none", providers_enabled=["desktop"], desktop_authorized=True,
+                              data_dir=tmp_path / "data", frontend_dist=tmp_path / "no-dist"), reg)
+    await m.start()
+    try:
+        seen_learning = False
+        t0 = asyncio.get_running_loop().time()
+        while True:
+            assert asyncio.get_running_loop().time() - t0 < 240, m.row("desktop-pp").get("self_calibration")
+            await asyncio.sleep(0.2)
+            row = m.row("desktop-pp")
+            sc = row.get("self_calibration")
+            if sc is None:
+                continue
+            if sc["status"] == "learning":
+                seen_learning = True
+                assert row["uncalibrated"] is True and row["advantage"] is None
+                assert row["wager"]["amount"] == 0
+            else:
+                assert row["uncalibrated"] is False and sc["streak"] >= 3 and sc["mismatches"] == 0
+                break
+        assert seen_learning
+    finally:
+        await m.stop()

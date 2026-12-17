@@ -259,8 +259,11 @@ class DesktopAdapter(ProviderAdapter):
     def table_id(self, cfg_id: str) -> str:
         return f"{TABLE_ID_PREFIX}{cfg_id}"
 
-    def _gate(self, cfg: DesktopTableConfig, profile):
-        """The table's self-calibration gate (``None`` unless the profile earns calibration per table)."""
+    def _gate(self, cfg: DesktopTableConfig, profile, *, read_only: bool = False):
+        """The table's self-calibration gate (``None`` unless the profile earns calibration per table).
+
+        ``read_only``: only look at the saved state (no region-size check, so nothing is relocked or written;
+        used by the preview, whose region may be an unsaved edit)."""
         from bjradar.recognition.digital_pipeline import uses_digital_reader
         from bjradar.recognition.self_calibration import SelfCalibrationGate, state_paths
 
@@ -268,7 +271,7 @@ class DesktopAdapter(ProviderAdapter):
             return None
         path, _ = state_paths(self.state_dir, cfg.id, profile.key)
         return SelfCalibrationGate(path, required=self.self_calibration_hands, table_key=cfg.id, profile_key=profile.key,
-                                   region_size=(cfg.region[2], cfg.region[3]))
+                                   region_size=None if read_only else (cfg.region[2], cfg.region[3]))
 
     def _descriptor(self, cfg: DesktopTableConfig, profile, gate=None) -> TableDescriptor:
         x, y, w, h = cfg.region
@@ -683,7 +686,15 @@ class DesktopAdapter(ProviderAdapter):
                  "boxes": [list(map(int, p.bbox)) for p in r.pills], "reason": r.reason} for o, r in fr.badges.items()] + [
                 {"kind": "icons", "owner": o, "state": r.state, "texts": [i.rank for i in r.icons],
                  "boxes": [list(map(int, i.bbox)) for i in r.icons], "reason": r.reason} for o, r in fr.icons.items()]}
-        note = f"{cfg.name} | {profile.name}" + ("" if profile.calibrated else " | UNCALIBRATED")
+        state = "" if profile.calibrated else " | UNCALIBRATED"
+        if profile.calibration_mode == "earned_per_table":
+            try:
+                g = self._gate(cfg, profile, read_only=True) if cfg.id in self.tables else None
+            except Exception:  # pragma: no cover - a damaged state file only changes the label
+                g = None
+            state = (" | SELF-CALIBRATED" if g is not None and g.calibrated else
+                     f" | LEARNING {g.streak}/{g.required}" if g is not None else " | LEARNING")
+        note = f"{cfg.name} | {profile.name}" + state
         if self.fake:
             note = "FAKE SCREEN | " + note
         img = draw_overlay(frame, profile.layout, dets, note=note, view_ok=False if blank else None)

@@ -35,6 +35,18 @@ Where card information comes from
   the number of badges other than a clean split, and every later card of a hand whose history is
   unknown.
 
+Filmed-card cross-check (optional)
+----------------------------------
+When the profile enables it (``digital_reader.cross_check_filmed``), the existing filmed-card
+pipeline (:class:`~bjradar.recognition.pipeline.VisionPipeline`) runs on the same frames and its
+CONFIDENT reads (``filmed_min_confidence``, default 0.97) are given to :meth:`DigitalTableTracker.add_filmed`.
+They are used twice: (a) an ambiguous total change is resolved only when the filmed values not yet
+accounted for in that hand form exactly one of the explanations of the change (``how = "filmed"``),
+(b) at the round end every hand's filmed values must be contained in the values the digital UI
+established; otherwise it is a MISMATCH (``filmed-card cross-check``). Off by default for the
+Pragmatic-style profiles: measured on the look-alike, the filmed classifier (made for the synthetic demo
+table) reads almost nothing there with confidence.
+
 Self-check every round (``RoundReport``)
 -----------------------------------------
 At the round end the tracker checks that (1) for icon games, every hand's final total badge equals
@@ -172,6 +184,8 @@ class TrackerSettings:
     #: ONE: an icon row that vanished at most this long before the round closed was the table clearing
     clear_window_s: float = 1.25
     bust_style: str = "number"
+    #: filmed-card cross-check (see module docstring): reads below this confidence are ignored
+    filmed_min_confidence: float = 0.97
 
 
 @dataclass
@@ -199,6 +213,17 @@ def _owner_seat(owner) -> Union[int, str]:
     if owner == "player":
         return 1
     return int(owner)
+
+
+def _ordered_prefix(h: "HandTrack") -> int:
+    """Number of leading cards whose ORDER is known. Cards established together as a multiset (``how`` =
+    ``multiset`` / ``filmed``) are recorded in sorted order; their real order is unknown, so order-dependent checks
+    (no card after 21, the dealer stops on 17) stop before them - a legal order was already required when they
+    were derived (:func:`explain_change`)."""
+    for i, c in enumerate(h.cards):
+        if c.how in ("multiset", "filmed"):
+            return i + 1  # the check may look at the prefix ending just before this card (vals[:i])
+    return len(h.cards)
 
 
 # ======================================================================================= tracker
@@ -235,6 +260,9 @@ class DigitalTableTracker:
         self.reports: list[RoundReport] = []
         self.last_report: Optional[RoundReport] = None
         self._pending_badges: dict = {}  # region -> pills of the last accepted reading (for learning)
+        self.since_seen: dict = {}  # region -> [frames since the accepted reading was last read, blank frame among them]
+        self.boundary_missed = False  # ONE: the open round's end was not seen (a new deal appeared instead)
+        self.filmed: dict = {}  # (owner, hand) -> {position: value} confident filmed-card reads of the open round
 
     # ------------------------------------------------------------------ helpers
     def _ev(self, cls, ts: float, **kw):
@@ -260,12 +288,71 @@ class DigitalTableTracker:
         return self._ev(CardObserved, ts, round_id=self.round_id, seat=seat, hand=hand.hand_id, position=pos,
                         rank=rank, value=None if rank else value, confidence=max(0.0, min(1.0, conf)), role=role)
 
+    # ------------------------------------------------------------------ filmed-card cross-check
+    def _owner_of_seat(self, seat):
+        if seat == "dealer":
+            return "dealer"
+        if seat == "burn":
+            return None
+        return "player" if self.icons_mode else int(seat)
+
+    def add_filmed(self, events) -> int:
+        """Confident filmed-card reads (``CardObserved`` with a rank) of the same frames; returns how many were kept.
+
+        Only kept while a round is open. A slot read with two different values is dropped (no evidence)."""
+        kept = 0
+        if not self.round_open:
+            return 0
+        for e in events:
+            if not isinstance(e, CardObserved) or e.rank is None or not e.face_up:
+                continue
+            if e.confidence < self.s.filmed_min_confidence:
+                continue
+            owner = self._owner_of_seat(e.seat)
+            if owner is None:
+                continue
+            slots = self.filmed.setdefault((owner, e.hand), {})
+            v = RANK_TO_INDEX[e.rank]
+            if e.position in slots and slots[e.position] not in (v, None):
+                slots[e.position] = None  # contradictory filmed reads: no evidence
+                self.counters["filmed:contradictory"] += 1
+                continue
+            slots[e.position] = v
+            kept += 1
+        return kept
+
+    def _filmed_values(self, owner, hand_id: int) -> list[int]:
+        return [v for v in (self.filmed.get((owner, hand_id)) or {}).values() if v is not None]
+
+    def _filmed_resolution(self, owner, h: HandTrack, text: str, kw: dict) -> Optional[tuple[int, ...]]:
+        """The filmed values of the hand not yet accounted for, if they legally explain ``text`` (else ``None``)."""
+        rest = Counter(self._filmed_values(owner, h.hand_id))
+        rest.subtract(Counter(h.values))
+        if any(n < 0 for n in rest.values()):
+            return None  # the filmed reads disagree with what is known: no resolution (checked at the end)
+        cand = tuple(sorted(rest.elements()))
+        if not cand or len(cand) > 6:
+            return None
+        if badge_text_for(h.values + list(cand), natural_allowed=kw["natural_allowed"], bust_style=kw["bust_style"]) != text:
+            return None
+        return cand if _legal_order(h.values, cand, kw["dealer"], 17, bool(self.rules.dealer_hits_soft17)) else None
+
     # ------------------------------------------------------------------ frames
     def process(self, read: FrameRead, ts: Optional[float] = None) -> list:
         ts = time.time() if ts is None else float(ts)
         keys = read.keys()
+        if read.blank:
+            # a lost (blank) frame shows no region at all: every known region is unreadable in it (this also
+            # breaks the stability runs and marks pending changes as "not seen arriving")
+            keys = {r: None for r in set(keys) | set(self.accepted) | set(self.stab.stable) | set(self.stab.run)}
         for region, key in keys.items():
             acc = self.accepted.get(region)
+            ss = self.since_seen.setdefault(region, [0, False])
+            if acc is not None and key is not None and key == acc[0]:
+                ss[0], ss[1] = 0, False
+            else:
+                ss[0] += 1  # a frame that does not show the accepted reading
+                ss[1] = ss[1] or read.blank
             if acc is not None and key is not None and key == acc[0]:
                 acc[1] = ts
                 if region[0] == "badge":
@@ -296,16 +383,54 @@ class DigitalTableTracker:
             return events
         if not self.round_open and any(k != () for k, _ in changed.values()):
             self._open_round(ts, events)
+        elif self.round_open and self.icons_mode and self._boundary_missed(changed):
+            # the rows now show a NEW deal although the table was never seen clearing (covered by a pop-up,
+            # lost frames): close the old round unverified (its end was not seen) and start a new one
+            self.counters["anomaly:round_end_not_seen"] += 1
+            self.boundary_missed = True
+            self._close_round(ts, events)
+            self._open_round(ts, events)
+        # a change only counts as "seen arriving" when the old reading was confirmed shortly before the new
+        # one: no lost (blank) frame and at most ``max_transient_unreadable`` other frames in between
+        clean = {r: (not self.since_seen.get(r, [0, False])[1]
+                     and self.since_seen.get(r, [0, False])[0] - self.stab.k <= self.s.max_transient_unreadable)
+                 for r in changed}
         # icons before badges (ONE: badges check the icons)
         for region in sorted(changed, key=lambda r: 0 if r[0] == "icons" else 1):
             key, first_ts = changed[region]
-            self._region_changed(region, key, first_ts, ts, read, events)
+            if not clean[region]:
+                self.counters["gap:not_seen_arriving"] += 1
+            self._region_changed(region, key, first_ts, ts, read, events, clean[region])
+            self.since_seen[region] = [0, False]
         if self.round_open and all(self.stab.stable.get(r) == () for r in keys) and len(self.stab.stable) == len(keys):
             self._close_round(ts, events)
         return events
 
+    @staticmethod
+    def _prefix_of(new: tuple, old: tuple) -> bool:
+        return len(new) <= len(old) and all(tuple(n) == tuple(o[:len(n)]) for n, o in zip(new, old))
+
+    def _boundary_missed(self, changed: dict) -> bool:
+        """ONE: the stable icon rows changed in a way only a new deal explains (a row shrank to something that is
+        not its beginning, or two rows changed to something that does not extend them in the same frame)."""
+        shrank, rewritten = False, 0
+        for region, (key, _first) in changed.items():
+            if region[0] != "icons" or not key:
+                continue
+            acc = self.accepted.get(region)
+            old = acc[0] if acc is not None else ()
+            if not old or self._prefix_of(key, old):
+                continue
+            if all(tuple(o) == tuple(n[:len(o)]) for o, n in zip(old, key)) and len(key) >= len(old):
+                continue  # an extension
+            rewritten += 1
+            if sum(len(g) for g in key) < sum(len(g) for g in old):
+                shrank = True
+        return shrank or rewritten >= 2
+
     def _open_round(self, ts: float, events: list) -> None:
         self.n_rounds += 1
+        self.boundary_missed = False
         self.round_id = f"dg{int(ts * 1000)}-{self.n_rounds}"
         self.round_open = True
         self.hands = {}
@@ -316,9 +441,11 @@ class DigitalTableTracker:
         self.blank_in_round = False
         self.mismatches, self.notes, self.samples = [], [], []
         self._round_counters = Counter()
+        self.filmed = {}
         events.append(self._ev(RoundStarted, ts, round_id=self.round_id))
 
-    def _region_changed(self, region, key, first_ts: float, ts: float, read: FrameRead, events: list) -> None:
+    def _region_changed(self, region, key, first_ts: float, ts: float, read: FrameRead, events: list,
+                        clean: bool = True) -> None:
         kind, owner = region
         acc = self.accepted.get(region)
         old_key, last_seen = (acc[0], acc[1]) if acc is not None else ((), None)
@@ -335,7 +462,7 @@ class DigitalTableTracker:
             elif not self.hands.get(owner):
                 self.accepted[region] = [key, ts]
             return
-        gap = None if last_seen is None else max(0.0, first_ts - last_seen)
+        gap = None if (last_seen is None or not clean) else max(0.0, first_ts - last_seen)
         if kind == "icons":
             self._icons_changed(owner, old_key, key, ts, read, events, region)
         elif self.icons_mode:
@@ -418,22 +545,29 @@ class DigitalTableTracker:
         bv = parse_badge(text)
         complete = text == "BJ" or (bv is not None and bv.hard is not None
                                     and bv.hard - sum(h.values) <= self.s.max_cards)
+        # confident filmed values may resolve an ambiguity: they must form, on their own, a legal explanation of
+        # the new text (a partial filmed view - a strict subset of the new cards - has a smaller hard total and
+        # can never produce the same text)
+        # (used only after the unique / cadence rules: a disagreement with them shows up in the round-end check)
+        ones = [m for m in any_n if len(m) == 1]
         if len(any_n) == 1 and complete:
             how = "single" if len(any_n[0]) == 1 else "multiset"
             chosen = any_n[0]
-        elif cadence:
-            ones = [m for m in any_n if len(m) == 1]
-            if len(ones) == 1:
-                how, chosen = "cadence", ones[0]
-            else:
+        elif cadence and len(ones) == 1:
+            how, chosen = "cadence", ones[0]
+        else:
+            filmed = self._filmed_resolution(owner, h, text, kw)
+            if filmed is not None:
+                how, chosen = "filmed", filmed
+            elif cadence:
                 events.append(self._missed(ts, owner, h, f"ambiguous: {prev_text!r} -> {text!r}"
                                            if ones else f"impossible: {prev_text!r} -> {text!r}"))
                 return
-        else:
-            events.append(self._missed(ts, owner, h, (f"ambiguous: {prev_text!r} -> {text!r} not seen within "
-                                                      f"{self.s.single_card_window_s:g}s ({len(any_n)} explanations)")
-                                       if any_n else f"impossible: {prev_text!r} -> {text!r}"))
-            return
+            else:
+                events.append(self._missed(ts, owner, h, (f"ambiguous: {prev_text!r} -> {text!r} not seen within "
+                                                          f"{self.s.single_card_window_s:g}s ({len(any_n)} explanations)")
+                                           if any_n else f"impossible: {prev_text!r} -> {text!r}"))
+                return
         for v in chosen:
             events.append(self._observe(ts, owner, h, v, None, how, conf))
 
@@ -516,6 +650,7 @@ class DigitalTableTracker:
         self.counters["round:" + rep.result] += 1
         for region in list(self.accepted):
             self.accepted[region] = [(), ts]
+        self.since_seen = {}
         self._pending_badges = {}
 
     def reconcile(self, ts: float) -> "RoundReport":
@@ -527,6 +662,11 @@ class DigitalTableTracker:
         missed = sum(h.missed for hs in self.hands.values() for h in hs)
         unverified = missed > 0 or any(h.broken for hs in self.hands.values() for h in hs)
         bust_style = self.s.bust_style
+        if self.boundary_missed:
+            # the table was never seen clearing: cards may have landed unseen before the next deal appeared
+            unverified = True
+            notes.append("round end not seen (the next deal appeared without the table clearing)")
+            missed_out.append((next(iter(self.hands), "dealer"), 0, "round end not seen"))
         # (1) icon games: badges must equal the icons' totals
         if self.icons_mode:
             for owner, vts in self.icon_vanish_ts.items():
@@ -604,7 +744,7 @@ class DigitalTableTracker:
                     live = True  # unknown: assume the dealer had to play
                     continue
                 vals = h.values
-                for k in range(1, len(vals)):
+                for k in range(1, _ordered_prefix(h)):
                     if best_total(vals[:k])[0] >= 21:
                         mism.append(f"{owner} hand {h.hand_id}: card after reaching {best_total(vals[:k])[0]}")
                         break
@@ -613,12 +753,27 @@ class DigitalTableTracker:
                 charlie = len(vals) >= 6
                 if vals and hard <= 21 and not natural and not charlie:
                     live = True
+        # (2b) filmed-card cross-check: confident filmed values must be among the digital UI's values
+        for (owner, hid), _slots in self.filmed.items():
+            fv = self._filmed_values(owner, hid)
+            hs = self.hands.get(owner) or []
+            h = next((x for x in hs if x.hand_id == hid), None)
+            if not fv or h is None or h.broken:
+                continue
+            extra = Counter(fv)
+            extra.subtract(Counter(h.values))
+            if any(n > 0 for n in extra.values()):
+                self.counters["crosscheck:mismatch"] += 1
+                mism.append(f"filmed-card cross-check: {owner} hand {hid} filmed values {sorted(fv)} "
+                            f"not among the digital values {sorted(h.values)}")
+            else:
+                self.counters["crosscheck:agree"] += 1
         # (3) dealer play
         d = (self.hands.get("dealer") or [None])[0]
         if d is not None and not d.broken and len(d.values) >= 2:
             vals = d.values
             h17 = bool(self.rules.dealer_hits_soft17)
-            for k in range(2, len(vals)):
+            for k in range(2, _ordered_prefix(d)):
                 total, _, soft = best_total(vals[:k])
                 if total > 17 or (total == 17 and not (h17 and soft)):
                     mism.append(f"dealer drew a card on {total}")
@@ -657,5 +812,6 @@ class DigitalTableTracker:
         """Forget everything (e.g. after a capture gap the tracker could not follow)."""
         self.stab.reset()
         self.accepted.clear()
+        self.since_seen.clear()
         self.round_open = False
         self.hands = {}

@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, 
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import type {
+  DesktopFakeWindow,
   DesktopMonitor,
   DesktopPreview,
   DesktopProfile,
@@ -58,11 +59,34 @@ const newKey = () => `k${++keySeq}`;
 
 const toDraft = (t: DesktopTableConfig): DraftTable => ({ ...configOf(t), key: newKey() });
 
-/** Profile chosen for a new rectangle: a calibrated one on the fake screen, else a non-synthetic one. */
+/**
+ * Profile chosen for a new rectangle: a calibrated one on the fake screen, else a non-synthetic one,
+ * preferring a self-calibrating (digital UI) profile over the legacy uncalibrated one.
+ */
 export function defaultProfile(profiles: readonly DesktopProfile[], fake: boolean): string {
   const ok = profiles.filter((p) => !p.error);
   if (fake) return (ok.find((p) => p.calibrated) ?? ok[0])?.key ?? "";
-  return (ok.find((p) => !p.key.startsWith("synthetic")) ?? ok[0])?.key ?? "";
+  const casino = ok.filter((p) => !p.key.startsWith("synthetic"));
+  return (casino.find((p) => p.calibration_mode === "earned_per_table") ?? casino[0] ?? ok[0])?.key ?? "";
+}
+
+/** Profile a FAKE screen window was drawn for, when the new rectangle's centre lies inside it. */
+export function fakeWindowHint(
+  windows: readonly DesktopFakeWindow[] | null | undefined,
+  monitor: number,
+  region: Region,
+  profiles: readonly DesktopProfile[],
+): string | null {
+  const cx = region[0] + region[2] / 2;
+  const cy = region[1] + region[3] / 2;
+  for (const w of windows ?? []) {
+    const [x, y, ww, hh] = w.region;
+    if (w.monitor === monitor && cx >= x && cx < x + ww && cy >= y && cy < y + hh) {
+      const hint = w.profile_hint;
+      if (hint && profiles.some((p) => p.key === hint && !p.error)) return hint;
+    }
+  }
+  return null;
 }
 
 /**
@@ -706,7 +730,9 @@ export function ScreenTables() {
       name,
       monitor: monitorIdx,
       region,
-      profile: lastProfile && profiles.some((p) => p.key === lastProfile) ? lastProfile : defaultProfile(profiles, !!st?.fake),
+      profile:
+        fakeWindowHint(st?.fake_windows, monitorIdx, region, profiles) ??
+        (lastProfile && profiles.some((p) => p.key === lastProfile) ? lastProfile : defaultProfile(profiles, !!st?.fake)),
       enabled: true,
     };
     setDraft([...list, t]);

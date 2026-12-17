@@ -749,6 +749,8 @@ export interface DesktopFakeWindow {
   monitor: number;
   region: [number, number, number, number];
   fake: true;
+  /** profile key the fake window is drawn for (e.g. "synthetic-demo", "pragmatic-blackjack-x") */
+  profile_hint?: string;
 }
 
 export interface DesktopStatus {
@@ -789,6 +791,12 @@ export interface DesktopProfile {
   rules_label?: string;
   recommended_min_width?: number | null;
   path?: string;
+  /** "manual" (calibrated flag in profile.json) | "earned_per_table" (self-calibrating digital UI reader) */
+  calibration_mode?: string;
+  /** the profile reads the game's digital UI (total badges / card icons) */
+  digital_ui?: boolean;
+  /** always false so far: no profile was tested on a real casino stream */
+  tested_on_real_stream?: boolean;
   /** present when the profile directory could not be loaded */
   error?: string;
 }

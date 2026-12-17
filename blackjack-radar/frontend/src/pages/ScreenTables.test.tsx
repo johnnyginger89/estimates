@@ -8,7 +8,7 @@ import { LiveProvider } from "../hooks/live";
 import { buildFixtures } from "../mocks/fixtures";
 import { FakeSocket } from "../test/fakeSocket";
 import { Dashboard } from "./Dashboard";
-import { ScreenTables, adoptSaved, defaultProfile, type DraftTable } from "./ScreenTables";
+import { ScreenTables, adoptSaved, defaultProfile, fakeWindowHint, type DraftTable } from "./ScreenTables";
 
 const MON1 = { index: 1, left: 0, top: 0, width: 2560, height: 1500, primary: true, pixel_scale: 1 };
 
@@ -398,6 +398,28 @@ describe("ScreenTables helpers", () => {
     expect(defaultProfile(PROFILES, true)).toBe("synthetic-demo");
     expect(defaultProfile(PROFILES, false)).toBe("pragmatic-UNCALIBRATED");
     expect(defaultProfile([], false)).toBe("");
+    const withSelfCal: DesktopProfile[] = [
+      ...PROFILES,
+      { key: "pragmatic-blackjack-x", name: "PP X", calibrated: false, builtin: true, calibration_mode: "earned_per_table" },
+    ];
+    expect(defaultProfile(withSelfCal, false)).toBe("pragmatic-blackjack-x");
+    expect(defaultProfile(withSelfCal, true)).toBe("synthetic-demo");
+  });
+
+  it("fakeWindowHint: the profile a fake window was drawn for, when the rectangle is inside it", () => {
+    const profs: DesktopProfile[] = [
+      ...PROFILES,
+      { key: "pragmatic-one-blackjack", name: "PP ONE", calibrated: false, builtin: true, calibration_mode: "earned_per_table" },
+    ];
+    const wins = [
+      { name: "A", monitor: 1, region: [40, 40, 1200, 675] as [number, number, number, number], fake: true as const, profile_hint: "synthetic-demo" },
+      { name: "ONE", monitor: 1, region: [40, 1480, 1200, 675] as [number, number, number, number], fake: true as const, profile_hint: "pragmatic-one-blackjack" },
+    ];
+    expect(fakeWindowHint(wins, 1, [50, 1500, 1100, 600], profs)).toBe("pragmatic-one-blackjack");
+    expect(fakeWindowHint(wins, 1, [50, 50, 1100, 600], profs)).toBe("synthetic-demo");
+    expect(fakeWindowHint(wins, 2, [50, 50, 1100, 600], profs)).toBeNull();
+    expect(fakeWindowHint(wins, 1, [2000, 50, 100, 100], profs)).toBeNull();
+    expect(fakeWindowHint(undefined, 1, [50, 50, 100, 100], profs)).toBeNull();
   });
 });
 

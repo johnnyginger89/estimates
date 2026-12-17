@@ -318,7 +318,8 @@ Each badge is found as a closed rounded pill. Its glyphs are matched against fon
 - ONE: every new icon is a card with its rank.
 - X: a badge change becomes card VALUES (`CardObserved` with `value`, never a rank) only when it is unambiguous:
   - exactly one set of cards explains the change, and no longer explanation can exist (e.g. `10` -> `BJ` is one ace);
-  - or the change was seen within 1.25 s, which is taken as one card. This is an **unconfirmed assumption** about the real game: that two cards never reach one hand that fast. Set `single_card_window_s` to `0` in the profile to switch it off.
+  - or the change was SEEN ARRIVING within 1.25 s (the old total was read shortly before the new one, with no lost/black frame and at most 2 unreadable frames in between), which is taken as one card. This is an **unconfirmed assumption** about the real game: that two cards never reach one hand that fast. Set `single_card_window_s` to `0` in the profile to switch it off.
+  - The first cards of a hand are counted the same way: the look-alike shows a total after every card, so the first badge (`7`) is one card seen arriving. A badge that first appears already holding two cards counts only if one set of values explains it (`2/12` = two aces, `BJ` = an ace and a ten-valued card); otherwise (`12` could be 2+10, 3+9, ...) both cards are missed. The split of a two-card total is never guessed.
 - Everything else produces `CardMissed` and the count becomes INVALID, never a guess. That includes:
   - several possible explanations (e.g. `10` -> `20` seen only after a gap);
   - a total that went down;
@@ -327,6 +328,8 @@ Each badge is found as a closed rounded pill. Its glyphs are matched against fon
   - a hand whose history is unknown;
   - a badge still unreadable when the round ends;
   - a player hand that ended with one card.
+  - a change across lost (black) frames, even a quick one: two cards may have landed meanwhile (found on the look-alike: a hole-card reveal and a dealer draw hidden by one dropout);
+  - ONE: a new deal that appears without the table being seen clearing (e.g. under a pop-up): the old round is closed as unverified and its count invalidated, not reported as a mismatch.
 - A clean split (`8+8` -> two `8` badges) is followed as a split.
 - **ONE Blackjack: cards drawn for other players.** Everyone shares one hand. Cards drawn for players who keep hitting after you stood are most likely not shown to you; this is unconfirmed either way. By default a ONE round therefore keeps the count only when nobody could have drawn more than you saw: your hand was a natural, busted, or reached six cards. Otherwise it is invalidated. In practice the ONE count is INVALID most of the time. Set `one_all_cards_visible: true` in the profile only if you verified on the real game that every card drawn appears in your view. On the look-alike, switching it on when it is not true gives VALID-and-wrong counts.
 
@@ -341,7 +344,7 @@ Each round gets one of these results:
 - **unverified**: something could not be checked, e.g. a badge was unreadable at the end;
 - **empty**.
 
-Glyphs and icons from fully reconciled rounds are learnt as per-table templates. Learnt templates are only used once every candidate character has 3 samples. When font and learnt templates disagree, the glyph is unreadable.
+Glyphs and icons from fully reconciled rounds are learnt as per-table templates. Learnt templates are only used once every candidate character has 3 samples. When font and learnt templates disagree, the glyph is unreadable. Crops of the filmed cards are not learnt: on X a badge change establishes only a card's value (a ten could be T, J, Q or K), which cannot label a rank template, and the filmed-card recogniser is not used on these tables by default (see Known limitations).
 
 **The per-table gate.** Each table + profile has its own state in `<data dir>/self_calibration/<table>__<profile>.json`, plus a `.templates.npz` file:
 - It starts as **LEARNING n/300**.
@@ -365,7 +368,33 @@ Even a self-calibrated table still needs `rules_confirmed` (and for ONE a known 
    ```
    This prints the self-check agreement (reconciled / (reconciled + mismatch)), the rounds by result, why cards were missed, and what the gate would have done. It writes nothing to the data dir. With a simulated recording (`render-synthetic-recording --style pragmatic-x`) it also compares every VALID count with the truth.
 
-@@ADV_TABLE@@
+**Measured on the SIMULATED look-alike** (3 seeds x 20 rounds per row, 1200 px unless stated; `tests/test_digital_reader.py` runs the same harness). Rounds are self-check results. "Round ends VALID and right" is low wherever one missed card invalidates the rest of the shoe (by design), and on a mid-shoe join (INCOMPLETE until the next shoe). ONE stays INVALID because of the hidden draws of other players (see above). Across every row: **0 VALID-and-wrong** round ends and, after the fixes below, 0 mismatches.
+
+| Table | Condition | Rounds | Reconciled | Mismatch | Unverified | Round ends VALID and right | VALID and wrong | Most common reasons a card was missed |
+|---|---|---|---|---|---|---|---|---|
+| X | clean frames | 57 | 57 | 0 | 0 | 57/57 | **0** | none |
+| X | 2-frame badge cross-fades | 57 | 57 | 0 | 0 | 57/57 | **0** | none |
+| X | heavy video noise | 57 | 57 | 0 | 0 | 57/57 | **0** | none |
+| X | hidden hole card, revealed later | 57 | 57 | 0 | 0 | 57/57 | **0** | none |
+| X | joined mid-shoe | 57 | 57 | 0 | 0 | 2/57 | **0** | none |
+| X | chat pop-ups over badges (15%) | 57 | 18 | 0 | 39 | 1/57 | **0** | ambiguous 51, hand history unknown 36, total badge unreadable at the end of the round 8 |
+| X | black dropouts (10%) | 49 | 1 | 0 | 48 | 0/49 | **0** | hand history unknown 197, ambiguous 129, total badge unreadable at the end of the round 30 |
+| X | 960 px, blurred/compressed UI | 57 | 1 | 0 | 56 | 0/57 | **0** | ambiguous 81, hand history unknown 52, total badge unreadable at the end of the round 48 |
+| X | pop-ups + dropouts + fades + hole card at 960 px, heavy noise, degraded UI | 52 | 0 | 0 | 52 | 0/52 | **0** | ambiguous 152, hand history unknown 122, total badge unreadable at the end of the round 33 |
+| ONE | clean frames | 57 | 55 | 0 | 2 | 1/57 | **0** | ONE: hidden draws of other players 41 |
+| ONE | 2-frame badge cross-fades | 57 | 55 | 0 | 2 | 1/57 | **0** | ONE: hidden draws of other players 41 |
+| ONE | heavy video noise | 57 | 55 | 0 | 2 | 1/57 | **0** | ONE: hidden draws of other players 41 |
+| ONE | hidden hole card, revealed later | 57 | 57 | 0 | 0 | 0/57 | **0** | ONE: hidden draws of other players 49 |
+| ONE | joined mid-shoe | 57 | 57 | 0 | 0 | 0/57 | **0** | ONE: hidden draws of other players 44 |
+| ONE | chat pop-ups over badges (15%) | 57 | 43 | 0 | 14 | 1/57 | **0** | ONE: hidden draws of other players 42, icons not fully seen 13, round end not seen 1 |
+| ONE | black dropouts (10%) | 57 | 32 | 0 | 25 | 1/57 | **0** | icons not fully seen 46, ONE: hidden draws of other players 42, round end not seen 7 |
+| ONE | 960 px, blurred/compressed UI | 57 | 6 | 0 | 51 | 1/57 | **0** | ONE: hidden draws of other players 41, icons not fully seen 2 |
+| ONE | pop-ups + dropouts + fades + hole card at 960 px, heavy noise, degraded UI | 57 | 5 | 0 | 52 | 0/57 | **0** | ONE: hidden draws of other players 49, icons not fully seen 31, round end not seen 4 |
+| ONE | ONE: your row stops after 2 cards | 57 | 57 | 0 | 0 | 0/57 | **0** | ONE: hidden draws of other players 52 |
+
+How X cards were counted over all rows: cadence 3804, single 963, multiset 2 (`cadence` = one card seen arriving, `single` = only one card can explain the change, `multiset` = only one set of values can). Three defects were found by this sweep and fixed before these numbers: a quick change across a dropout was taken as one card (now "not seen arriving"), and cards established as a set were checked in sorted order (a false "dealer drew on 17" mismatch), and a ONE round whose clearing was hidden by a pop-up was reported as a mismatch (it is now a missed round end, unverified).
+
+What this means for the gate: on clean or noisy-but-uninterrupted pictures X reconciles every round and unlocks after 300 hands; with frequent pop-ups, dropouts or a small blurred window most rounds are unverified, the streak grows slowly or not at all, and the table stays in LEARNING (no advice), which is the intended failure mode.
 
 ### Cost per table
 
@@ -423,7 +452,7 @@ Every setting can be set by environment variable (prefix `BJR_`, see `backend/bj
 
 ```bash
 cd backend
-python -m pytest -q -m "not slow"      # 880 tests (875 pass, 5 skipped here), about 7 min on 4 cores
+python -m pytest -q -m "not slow"      # 952 tests (947 pass, 5 skipped here), about 12 min on 4 cores
 python -m pytest -q -m slow            # long statistical / vision sweeps
 BJR_TEST_POSTGRES_URL=postgresql+asyncpg://... python -m pytest -q tests/test_storage.py
 
@@ -459,10 +488,12 @@ What the tests cover:
   - exact reading of badges and icons;
   - exact counts on clean frames for both variants;
   - never VALID-and-wrong under pop-ups, dropouts, fades, hole cards, mid-shoe joins, degraded UI at 960 px and heavy noise (more seeds and the ONE viewer-autostand case under `-m slow`);
+  - a change across lost frames is not taken as one card; a ONE deal that appears without the table clearing is a missed round end; cards established as a set are not order-checked;
+  - the optional filmed-card cross-check (resolves an ambiguity only with confident matching reads; a disagreement is a mismatch);
   - the gate's lock / unlock / relock and persistence;
-  - the desktop wiring (LEARNING until unlocked, persisted across restarts);
+  - the desktop wiring (LEARNING until unlocked, persisted across restarts, a preview of an unsaved region does not relock) and, through the TableManager, that a LEARNING row has no advantage and no wager;
   - `evaluate-recording` for digital profiles.
-- **Dashboard:** frontend unit tests (144) and a live end-to-end run.
+- **Dashboard:** frontend unit tests (142) and a live end-to-end run.
 - **Regressions:** each defect found in review has its own test (`tests/test_review_regressions.py`).
 
 ## Measured performance
@@ -514,8 +545,9 @@ Measured on a 4-core cloud VM; numbers vary with hardware.
     - fades last fewer than 3 frames;
     - a new total stays on screen for more than 2 frames;
     - X shows a total after every card.
+  - On the look-alike the reader is weak on small or blurred pictures: at 960 px with a compressed UI only 1 of 57 X rounds reconciled (none wrong). Frequent black dropouts or pop-ups also leave most rounds unverified. Such a table stays in LEARNING; use a window at least 1200 px wide and keep chat and pop-ups away from the badges.
   - ONE Blackjack most likely hides the cards drawn for other players after you stood. Its count is therefore INVALID in most rounds unless you confirm otherwise.
-  - The filmed-card recogniser is not used as a cross-check on these tables. On the look-alike it found too few cards to help (82 of 144 frames with the right number of cards) and made wrong reads (3 wrong against 6 right, one at 0.96 confidence).
+  - The filmed-card cross-check (`cross_check_filmed` in the profile's `digital_reader`) is implemented but OFF by default. The filmed-card classifier was made for the synthetic demo table; on the Pragmatic look-alike it made 5 reads in 3 rounds, all at confidence 0.67 or lower and mostly in the wrong slot, and it costs about 90 ms per frame. When switched on, only reads at confidence 0.97 or higher are used: to resolve a total change that is otherwise ambiguous, and as a round-end check (a disagreement is a mismatch).
 - **Advantage model:**
   - It is linear in true count (clipped at ±10) and does not model the extra advantage of deep counts.
   - Without `calibrate`, it uses an analytic prior fitted to our own simulations.

@@ -187,7 +187,7 @@ blackjack-radar/
     * ONE: each new icon is `CardObserved(rank=...)`; badges are only a cross-check.
     * X: a badge change gives card VALUES (`CardObserved(value=...)`, never a rank) only if (a) exactly one multiset of
       1..`max_cards` values explains it AND no longer explanation can exist (the hard total rose by at most
-      `max_cards`, or `BJ`), or (b) the change was seen within `single_card_window_s` (ASSUMPTION, unconfirmed for
+      `max_cards`, or `BJ`), or (b) the change was seen ARRIVING within `single_card_window_s` (old reading confirmed shortly before: no blank frame and at most `max_transient_unreadable` non-confirming frames besides the new reading's stable run) (ASSUMPTION, unconfirmed for
       the real game: two cards never reach one hand that fast) and exactly one single card explains it. Legal play
       is required (no card after 21, dealer stops on 17 with S17). Everything else (several explanations, a
       decrease, a total that vanished and came back different after a gap, a split that does not show the pair,
@@ -195,9 +195,15 @@ blackjack-radar/
       guess. A clean split (`a+a` -> two badges `a`, `a`, seen in time) emits `HandSplit`.
     * Round boundaries: first stable non-empty reading -> `RoundStarted`; every region stably empty -> self-check,
       `CardMissed` for anything it cannot vouch for, `RoundEnded`.
+      ONE: a stable icon row that shrinks to something that is not its beginning, or two rows rewritten in the
+      same frame, is a new deal whose clearing was not seen: the old round closes `unverified` with a `CardMissed`
+      ("round end not seen") and a new round opens. A blank frame is unreadable for every region (it breaks
+      stability runs).
     * Self-check (`reconcile`): result `reconciled` | `mismatch` | `unverified` | `empty`. Mismatch = a
       contradiction between two readings (ONE badge vs icon total while both were current, an icon that changed,
-      a card after 21, a dealer that drew on 17 or stood below 17 with a live player hand). Unverified = a card
+      a card after 21, a dealer that drew on 17 or stood below 17 with a live player hand). Order-dependent checks stop
+      before cards established as a set (`multiset` / `filmed`, recorded in sorted order; a legal order was required
+      when they were derived). Unverified = a card
       missed, a badge unreadable for more than `max_transient_unreadable` frames until the round ended, icons
       hidden at the end without a current badge that vouches for them, a player hand with one card. Mismatch and
       unverified rounds emit `CardMissed` when the count may be affected (count INVALID).
@@ -216,8 +222,16 @@ blackjack-radar/
     profiles): self-check agreement, results, missed reasons, gate, and VALID-and-wrong vs `pp_rounds.jsonl` if
     present. Settings from `profile.json` `digital_reader {stable_frames, single_card_window_s, max_cards,
     clear_window_s}`.
-  * The filmed-card pipeline is NOT used as a cross-check on these tables yet (measured on the look-alike: it read
-    too few cards to be useful and made wrong reads); see README "Known issues".
+  * Filmed-card cross-check (optional, `digital_reader.cross_check_filmed`, default false;
+    `DigitalPipeline(..., filmed=obj)` takes any object with `process_frame(frame, ts)`): the existing
+    `VisionPipeline` runs on the same frames; its `CardObserved` with a rank and confidence >=
+    `filmed_min_confidence` (0.97) go to `DigitalTableTracker.add_filmed` (never to the core). They (a) resolve a
+    badge change that the unique / cadence rules leave ambiguous, only when the hand's filmed values not yet
+    accounted for are on their own a legal explanation of the new text (a strict subset of the new cards has a
+    smaller hard total, so a partial filmed view never qualifies), and (b) at the round end must be contained in
+    each hand's digital values, else `mismatch` (`filmed-card cross-check`, relocks the gate). Off by default:
+    measured on the look-alike the filmed classifier (made for the synthetic demo table) gave 5 reads in 3 rounds,
+    all at confidence <= 0.67 and mostly in the wrong slot, at about 90 ms per frame.
 * `bjradar.recognition.overlay` — draws profile ROIs (and `extra.digital` regions) and detections on a frame (preview, evaluator overlays).
 * `bjradar.recognition.recording` — frame-directory recordings (`meta.json`, `frames.jsonl`, `frames/NNNNNN.png|jpg`):
   `record_screen`, `convert_video` (phone / OBS video -> frame dir), `render_synthetic_recording` (with

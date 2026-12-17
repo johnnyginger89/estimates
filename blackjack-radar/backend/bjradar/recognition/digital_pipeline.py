@@ -18,7 +18,9 @@ Per frame:
 Profile knobs (``profile.json`` ``"digital_reader": {...}``, all optional):
 ``stable_frames`` (3), ``single_card_window_s`` (1.25; an UNCONFIRMED assumption about the real game),
 ``max_cards`` (4), ``clear_window_s`` (1.25), ``one_all_cards_visible`` (false; UNCONFIRMED - see
-:class:`~bjradar.recognition.digital_events.TrackerSettings`).
+:class:`~bjradar.recognition.digital_events.TrackerSettings`), ``cross_check_filmed`` (false: also run the
+filmed-card :class:`~bjradar.recognition.pipeline.VisionPipeline` on every frame and cross-check its
+confident reads, see :mod:`bjradar.recognition.digital_events`), ``filmed_min_confidence`` (0.97).
 
 Nothing here has been tested on a real Pragmatic Play stream.
 """
@@ -54,6 +56,7 @@ def settings_from_profile(profile) -> TrackerSettings:
         max_cards=int(cfg.get("max_cards", 4)),
         clear_window_s=float(cfg.get("clear_window_s", 1.25)),
         one_all_cards_visible=bool(cfg.get("one_all_cards_visible", False)),
+        filmed_min_confidence=float(cfg.get("filmed_min_confidence", 0.97)),
         bust_style=(dl.badge_text.get("bust", "number") if dl is not None else "number"),
     )
 
@@ -62,7 +65,8 @@ class DigitalPipeline:
     def __init__(self, table_id: str, profile, *, state_dir: Optional[Path] = None, table_key: Optional[str] = None,
                  required: int = DEFAULT_REQUIRED_HANDS, region_size: Optional[tuple[int, int]] = None,
                  settings: Optional[TrackerSettings] = None, banners: bool = True, use_tesseract: Optional[bool] = None,
-                 learn: bool = True, reader_config: Optional[ReaderConfig] = None, clock=time.time) -> None:
+                 learn: bool = True, reader_config: Optional[ReaderConfig] = None, clock=time.time,
+                 filmed=None) -> None:
         dl = profile.digital()
         if dl is None:
             raise ValueError(f"profile {profile.key} has no digital UI description (layout.json extra.digital)")
@@ -77,6 +81,13 @@ class DigitalPipeline:
         self.tracker = DigitalTableTracker(table_id, dl, profile.rules, settings or settings_from_profile(profile))
         self.gate = SelfCalibrationGate(gate_path, required=required, table_key=table_key or table_id,
                                         profile_key=profile.key, region_size=region_size, clock=clock)
+        #: optional filmed-card pipeline for the cross-check (anything with ``process_frame(frame, ts)``)
+        if filmed is None and bool(((profile.extra or {}).get("digital_reader") or {}).get("cross_check_filmed", False)):
+            from .pipeline import VisionPipeline
+
+            filmed = VisionPipeline(table_id, layout=profile.layout, classifier=profile.classifier(), rules=profile.rules,
+                                    use_tesseract=bool(use_tesseract), banners=False)
+        self.filmed = filmed
         self.banner_rect = profile.layout.banner if banners else None
         self._banner_run: tuple[Optional[str], int] = (None, 0)
         self._banner_fired: set[str] = set()
@@ -99,6 +110,9 @@ class DigitalPipeline:
             events.extend(self._banner(frame, ts))
         read = self.reader.read(frame)
         self.last_read = read
+        if self.filmed is not None:
+            # filmed-card reads of the same frame: only a cross-check / disambiguation input, never emitted
+            self.counters["filmed:kept"] += self.tracker.add_filmed(self.filmed.process_frame(frame, ts))
         n_reports = len(self.tracker.reports)
         events.extend(self.tracker.process(read, ts))
         for rep in self.tracker.reports[n_reports:]:
